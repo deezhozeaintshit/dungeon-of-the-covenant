@@ -75,23 +75,24 @@ export class SettingsPanel {
           <div class="settings-tab" id="tab-video">
             <div class="setting-row">
               <label>Bloom Intensity</label>
-              <input type="range" id="setting-bloom" min="0" max="100" value="80">
-              <span id="bloom-value">0.8</span>
+              <input type="range" id="setting-bloom" min="0" max="100" value="${Math.round((this.game.renderer?.userBloom ?? 0.8) * 100)}">
+              <span id="bloom-value">${(this.game.renderer?.userBloom ?? 0.8).toFixed(1)}</span>
             </div>
             <div class="setting-row">
               <label>Effects Quality</label>
               <select id="setting-fxquality">
-                <option value="auto" selected>Auto (Recommended)</option>
-                <option value="high">High</option>
+                <option value="auto">Auto (Recommended)</option>
                 <option value="low">Low</option>
-                <option value="off">Off</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="ultra">Ultra</option>
               </select>
             </div>
             <div class="setting-row">
               <label>Shadow Quality</label>
               <select id="setting-shadows">
                 <option value="low">Low (512px)</option>
-                <option value="medium" selected>Medium (1024px)</option>
+                <option value="medium">Medium (1024px)</option>
                 <option value="high">High (2048px)</option>
               </select>
             </div>
@@ -119,64 +120,48 @@ export class SettingsPanel {
                 <option value="off">Off</option>
               </select>
             </div>
+            <!-- [Step 5] Live controls display: filled from
+                 GameControls.getKeybinds() every time the panel opens, so it
+                 shows the player's ACTUAL current bindings — not the static
+                 text that used to claim Attack = Space (Space is Jump) and
+                 Rotate Camera = Q / E (no such binding exists). -->
+            <div id="settings-controls-list" aria-live="polite"></div>
             <div class="setting-row">
-              <label>Move Forward</label>
-              <span class="key-bind">W / ↑</span>
-            </div>
-            <div class="setting-row">
-              <label>Move Backward</label>
-              <span class="key-bind">S / ↓</span>
-            </div>
-            <div class="setting-row">
-              <label>Move Left</label>
-              <span class="key-bind">A / ←</span>
-            </div>
-            <div class="setting-row">
-              <label>Move Right</label>
-              <span class="key-bind">D / →</span>
-            </div>
-            <div class="setting-row">
-              <label>Attack</label>
-              <span class="key-bind">Space</span>
-            </div>
-            <div class="setting-row">
-              <label>Skill 1</label>
-              <span class="key-bind">1</span>
-            </div>
-            <div class="setting-row">
-              <label>Skill 2</label>
-              <span class="key-bind">2</span>
-            </div>
-            <div class="setting-row">
-              <label>Skill 3</label>
-              <span class="key-bind">3 / R</span>
-            </div>
-            <div class="setting-row">
-              <label>War Horn</label>
-              <span class="key-bind">H</span>
-            </div>
-            <div class="setting-row">
-              <label>Rotate Camera Left</label>
-              <span class="key-bind">Q</span>
-            </div>
-            <div class="setting-row">
-              <label>Rotate Camera Right</label>
-              <span class="key-bind">E</span>
+              <label>Touch layout</label>
+              <span class="key-bind" id="settings-touch-layout">—</span>
             </div>
           </div>
           <!-- Accessibility Settings -->
           <div class="settings-tab" id="tab-accessibility">
             <div class="setting-row">
               <label>High Contrast Mode</label>
-              <input type="checkbox" id="setting-highcontrast">
+              <input type="checkbox" id="setting-highcontrast" ${this.game.qol?.features.highContrast ? 'checked' : ''}>
             </div>
             <div class="setting-row">
               <label>Larger Health Bars</label>
-              <input type="checkbox" id="setting-largebars">
+              <input type="checkbox" id="setting-largebars" ${this.game.qol?.features.largeBars ? 'checked' : ''}>
             </div>
             <div class="setting-row">
               <label>Show Enemy Health</label>
-              <input type="checkbox" id="setting-enemyhealth" checked>
+              <input type="checkbox" id="setting-enemyhealth" ${this.game.qol?.features.showEnemyHealth !== false ? 'checked' : ''}>
+            </div>
+            <!-- [Step 5] Colorblind mode + text scaling (were entirely missing). -->
+            <div class="setting-row">
+              <label for="setting-colorblind">Colorblind Mode</label>
+              <select id="setting-colorblind" aria-label="Colorblind mode">
+                <option value="off">Off</option>
+                <option value="deuteranopia">Deuteranopia (red-green)</option>
+                <option value="protanopia">Protanopia (red-blind)</option>
+                <option value="tritanopia">Tritanopia (blue-yellow)</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <label for="setting-textscale">Text Size</label>
+              <select id="setting-textscale" aria-label="Text size scaling">
+                <option value="1">100% (default)</option>
+                <option value="1.25">125%</option>
+                <option value="1.5">150%</option>
+              </select>
             </div>
           </div>
         </div>
@@ -274,10 +259,21 @@ export class SettingsPanel {
       }
     });
 
-    // Effects quality: off / low / high / auto (auto degrades on fps drops)
+    // Effects quality: low / medium / high / ultra / auto — applies
+    // immediately, no reload. Also syncs the shadow select (tier default)
+    // and the particle budget (tier density multiplier).
     document.getElementById('setting-fxquality')?.addEventListener('change', (e) => {
       if (this.game.renderer && typeof this.game.renderer.setQuality === 'function') {
         this.game.renderer.setQuality(e.target.value);
+        this._syncVideoControls();
+      }
+    });
+
+    // Shadow quality: live-resizes the directional light's shadow map
+    // (512 / 1024 / 2048). Previously dead UI — no listener existed.
+    document.getElementById('setting-shadows')?.addEventListener('change', (e) => {
+      if (this.game.renderer && typeof this.game.renderer.setShadowQuality === 'function') {
+        this.game.renderer.setShadowQuality(e.target.value);
       }
     });
 
@@ -306,6 +302,29 @@ export class SettingsPanel {
       }
     });
 
+    // [Step 5] Larger health bars — was a dead checkbox (no listener).
+    // Enlarges the HUD HP/mana/boss bars (36/27/28px) + overhead 3D bars.
+    document.getElementById('setting-largebars')?.addEventListener('change', (e) => {
+      if (this.game.qol) this.game.qol.setLargeBars(e.target.checked);
+    });
+
+    // [Step 5] Show enemy health — was a dead checkbox (no listener).
+    // Toggles every hostile overhead HP bar live.
+    document.getElementById('setting-enemyhealth')?.addEventListener('change', (e) => {
+      if (this.game.qol) this.game.qol.setShowEnemyHealth(e.target.checked);
+    });
+
+    // [Step 5] Colorblind mode — new. Re-maps the red/green-dependent
+    // damage-number + enemy-health-bar colors (see ui/theme.js palettes).
+    document.getElementById('setting-colorblind')?.addEventListener('change', (e) => {
+      if (this.game.qol) this.game.qol.setColorblind(e.target.value);
+    });
+
+    // [Step 5] Text scaling — new. 100% / 125% / 150% HUD + damage numbers.
+    document.getElementById('setting-textscale')?.addEventListener('change', (e) => {
+      if (this.game.qol) this.game.qol.setTextScale(Number(e.target.value));
+    });
+
     // Quality of Life toggles
     document.getElementById('setting-autopickup')?.addEventListener('change', (e) => {
       if (this.game.qol) this.game.qol.toggleAutoPickup();
@@ -329,11 +348,68 @@ export class SettingsPanel {
     });
   }
 
+  // Keep the Video tab honest: reflect the live renderer state every time
+  // the panel opens (quality mode may have changed via auto-tune, and the
+  // shadow select follows the tier default unless the user overrode it).
+  _syncVideoControls() {
+    const r = this.game.renderer;
+    const fxSel = document.getElementById('setting-fxquality');
+    if (fxSel && r) fxSel.value = r.qualityMode || 'auto';
+    const shSel = document.getElementById('setting-shadows');
+    if (shSel && r && typeof r.getShadowQuality === 'function') {
+      const sq = r.getShadowQuality();
+      shSel.value = sq === 'off' ? 'low' : sq; // select has no Off option
+    }
+    // Tier particle density -> feelFX budget (low 0.35 / medium 0.7 / high 1.0).
+    // The Particle Quality select stays a live override afterwards.
+    if (r && this.game.feelFX && typeof this.game.feelFX.setParticleBudget === 'function') {
+      const level = r.qualityEffective === 'low' ? 'low'
+        : r.qualityEffective === 'medium' ? 'medium' : 'high';
+      this.game.feelFX.setParticleBudget(level);
+      const pSel = document.getElementById('setting-particles');
+      if (pSel) pSel.value = level;
+    }
+  }
+
+  // [Step 5] Live controls display: rebuild the Controls tab from the
+  // actual bindings every time the panel opens, plus the live touch layout.
+  _syncControlsDisplay() {
+    const list = document.getElementById('settings-controls-list');
+    if (list && this.game.controls && typeof this.game.controls.getKeybinds === 'function') {
+      const binds = this.game.controls.getKeybinds();
+      list.innerHTML = binds.map(b =>
+        `<div class="setting-row"><label>${b.action}</label>` +
+        `<span class="key-bind">${b.keys}</span></div>`).join('');
+    }
+    const touchEl = document.getElementById('settings-touch-layout');
+    if (touchEl && this.game.controls && typeof this.game.controls.getTouchLayout === 'function') {
+      const t = this.game.controls.getTouchLayout();
+      touchEl.textContent = `Mode: ${t.preference} (${t.active ? 'active' : 'inactive'}${t.detected ? ', touch detected' : ''}) — ${t.joystick}; ${t.buttons}`;
+    }
+  }
+
+  // [Step 5] Keep the Accessibility tab honest: re-read live QoL state on open.
+  _syncAccessibilityControls() {
+    const f = this.game.qol?.features;
+    if (!f) return;
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.checked = !!v; };
+    set('setting-highcontrast', f.highContrast);
+    set('setting-largebars', f.largeBars);
+    set('setting-enemyhealth', f.showEnemyHealth !== false);
+    const cb = document.getElementById('setting-colorblind');
+    if (cb) cb.value = f.colorblind || 'off';
+    const ts = document.getElementById('setting-textscale');
+    if (ts) ts.value = String(f.textScale ?? 1);
+  }
+
   // Open settings
   open() {
     this.isOpen = true;
     document.getElementById('settings-panel')?.classList.remove('hidden');
     document.body.style.overflow = 'hidden';
+    this._syncVideoControls();
+    this._syncControlsDisplay();
+    this._syncAccessibilityControls();
   }
 
   // Close settings
@@ -357,6 +433,16 @@ export class SettingsPanel {
   resetSettings() {
     if (this.game.qol) {
       this.game.qol.resetSettings();
+    }
+    // Clear the persisted graphics choices too, so Reset returns to the
+    // auto-detected default instead of re-applying the saved tier/shadows.
+    // (Keys live in renderer.js: dotc_quality_mode / dotc_shadow_quality.)
+    try {
+      localStorage.removeItem('dotc_quality_mode');
+      localStorage.removeItem('dotc_shadow_quality');
+    } catch (e) { /* private mode */ }
+    if (this.game.renderer && typeof this.game.renderer.clearShadowOverride === 'function') {
+      this.game.renderer.clearShadowOverride();
     }
     // Reload page to reset all settings
     setTimeout(() => window.location.reload(), 300);

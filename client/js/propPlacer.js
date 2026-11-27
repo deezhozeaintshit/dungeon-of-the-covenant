@@ -16,6 +16,9 @@ import * as THREE from '/vendor/three.module.js';
 // Phase 4 (workstream 6: PERFORMANCE PASS): InstancedMesh batching for static
 // props + distance LOD on instanced decor parts. See client/js/perf/.
 import { PropInstancer, STATIC_PROP_TYPES } from './perf/propInstancer.js';
+// Step 2: the instancer's decor gating is driven by LODManager.update()
+// (same driver + tier constants as the mobs) via this registry.
+import { registerPropInstancer, unregisterPropInstancer } from './perf/lodSystem.js';
 // [perf-workstream] within-prop static part merging for dynamic props.
 import { batchStaticMeshes, isBatchingEnabled, disposeBatchedMeshes } from './perf/staticBatcher.js';
 
@@ -497,7 +500,11 @@ export class PropPlacer {
       this.group = null;
     }
     // Phase 4 perf: drop batched instance data with the group.
-    if (this.instancer) this.instancer.reset();
+    if (this.instancer) {
+      unregisterPropInstancer(this.instancer);
+      this.instancer.reset();
+      this.instancer = null;
+    }
   }
 
   hitsKeepOut(x, z, rad) {
@@ -591,6 +598,11 @@ export class PropPlacer {
     if (this.instancing) {
       this.instancer = new PropInstancer((type, template, seedRng) =>
         BUILDERS[type](seedRng, template, null));
+      // Step 2: wire decor gating into the shared LOD driver
+      // (LODManager.update, same call that evaluates mobs). updateLOD()
+      // below keeps calling it directly too — the instancer throttles
+      // internally, so the double call is idempotent.
+      registerPropInstancer(this.instancer);
     } else {
       this.instancer = null;
     }

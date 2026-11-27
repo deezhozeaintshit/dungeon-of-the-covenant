@@ -924,6 +924,30 @@ function handleClientMessage(ws, socketId, data) {
       break;
     }
 
+    // Step 5 (systems): quest chain + daily/weekly challenge state. The
+    // client asks after joining (socketMeta is set by then, so the room
+    // broadcast reaches it). These messages NEVER carry progress — progress
+    // is server-observed only. `quest_restore` replays a GUEST's own
+    // localStorage mirror; it is sanitized and ignored for linked accounts
+    // (see systems/QuestChain.js / systems/Challenges.js).
+    case 'quest_request_state': {
+      const meta = socketMeta.get(ws);
+      if (!meta) return;
+      const room = rooms.get(meta.roomCode);
+      const player = room && room.players[meta.playerId];
+      if (room && player) room.sendQuestStateTo(player);
+      break;
+    }
+
+    case 'quest_restore': {
+      const meta = socketMeta.get(ws);
+      if (!meta) return;
+      const room = rooms.get(meta.roomCode);
+      const player = room && room.players[meta.playerId];
+      if (room && player) room.restoreGuestQuest(player, data.questChain, data.challenges);
+      break;
+    }
+
     case 'tactical_command': {
       const meta = socketMeta.get(ws);
       if (!meta) return;
@@ -974,6 +998,48 @@ function handleClientMessage(ws, socketId, data) {
       const room = rooms.get(meta.roomCode);
       if (room && typeof room.handleGearUnequip === 'function') {
         room.handleGearUnequip(meta.playerId, data.slot);
+      }
+      break;
+    }
+
+    // Step 5 (loot depth): stash store/retrieve + gear salvage. The client
+    // sends only an itemId; Stash/Crafting validate ownership server-side.
+    case 'stash_store': {
+      const meta = socketMeta.get(ws);
+      if (!meta) return;
+      const room = rooms.get(meta.roomCode);
+      if (room && typeof room.handleStashStore === 'function') {
+        room.handleStashStore(meta.playerId, data.itemId);
+      }
+      break;
+    }
+
+    case 'stash_retrieve': {
+      const meta = socketMeta.get(ws);
+      if (!meta) return;
+      const room = rooms.get(meta.roomCode);
+      if (room && typeof room.handleStashRetrieve === 'function') {
+        room.handleStashRetrieve(meta.playerId, data.itemId);
+      }
+      break;
+    }
+
+    case 'gear_salvage': {
+      const meta = socketMeta.get(ws);
+      if (!meta) return;
+      const room = rooms.get(meta.roomCode);
+      if (room && typeof room.handleGearSalvage === 'function') {
+        room.handleGearSalvage(meta.playerId, data.itemId);
+      }
+      break;
+    }
+
+    case 'stash_sync': {
+      const meta = socketMeta.get(ws);
+      if (!meta) return;
+      const room = rooms.get(meta.roomCode);
+      if (room && typeof room.handleStashSync === 'function') {
+        room.handleStashSync(meta.playerId);
       }
       break;
     }

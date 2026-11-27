@@ -29,6 +29,7 @@
 
 const Health = require('./Health');
 const LootGenerator = require('../LootGenerator');
+const ItemSets = require('./ItemSets');
 
 const SLOTS = ['weapon', 'armor', 'relic'];
 const INVENTORY_CAP = 40;
@@ -79,6 +80,12 @@ function sanitizeItem(raw) {
   const rarityRec = LootGenerator.isValidRarity(rarity) ? rarity : 'common';
   const color = /^#[0-9a-fA-F]{6}$/.test(raw.color) ? raw.color : '#c0c6d4';
   const gearScore = LootGenerator.gearScoreFor(stats);
+  // Step 5 (loot depth): set membership survives sanitize, but only for a
+  // known set id — a forged setId is dropped, and the set name is always
+  // re-derived from the definition (never trusted from the client).
+  const setDef = ItemSets.isSetId(raw.setId) ? ItemSets.getSet(raw.setId) : null;
+  // Step 5 (crafting): Forge Rank survives sanitize, clamped to the temper cap.
+  const forgeLevel = Math.max(0, Math.min(5, Math.floor(_num(raw.forgeLevel, 0))));
   return {
     id: String(raw.id || `item_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`),
     name,
@@ -90,7 +97,10 @@ function sanitizeItem(raw) {
     biome: String(raw.biome || '').slice(0, 40) || undefined,
     gearScore,
     stats,
-    summary: summarizeStats(stats)
+    summary: summarizeStats(stats),
+    setId: setDef ? setDef.id : undefined,
+    setName: setDef ? setDef.name : undefined,
+    forgeLevel: forgeLevel || undefined
   };
 }
 
@@ -125,9 +135,23 @@ function initPlayer(player) {
 }
 
 function snapshotFields(player) {
+  const equipped = player.equipped || {};
+  // Step 5 (visible gear): the tick snapshot carries the equipped weapon /
+  // armor identity (name + rarity + set) so every client can render gear
+  // changes on the hero model. Names only — stats never ride the snapshot.
+  const visualFor = (slot) => {
+    const it = equipped[slot];
+    if (!it) return null;
+    return { name: it.name, rarity: it.rarity, color: it.color, setId: it.setId || null };
+  };
   return {
     gearScore: player.gearScore || 0,
-    gearBonus: { ..._zeroBonus(), ...(player.gearBonus || {}) }
+    gearBonus: { ..._zeroBonus(), ...(player.gearBonus || {}) },
+    gearVisual: {
+      weapon: visualFor('weapon'),
+      armor: visualFor('armor'),
+      relic: visualFor('relic')
+    }
     // NOTE: inventory is intentionally NOT in the broadcast snapshot —
     // it goes out via targeted inventory_update only.
   };
@@ -161,6 +185,9 @@ function sendInventoryUpdate(room, player) {
     },
     gearBonus: { ...player.gearBonus },
     gearScore: player.gearScore,
+    // Step 5 (loot depth): active set bonuses, so the inventory UI can show
+    // which sets are live and what they grant.
+    setBonuses: (player.setBonuses || []).map(s => ({ ...s, bonuses: [...s.bonuses] })),
     cap: INVENTORY_CAP
   });
 }
@@ -199,6 +226,13 @@ function _reapplyGear(room, player) {
     for (const key of STAT_KEYS) bonus[key] += _num(item.stats[key], 0);
     gearScore += _num(item.gearScore, 0);
   }
+  // Step 5 (loot depth): set bonuses are computed purely from the equipped
+  // items and folded into the same bonus object, so they apply on equip and
+  // are exactly subtracted on the next reapply (unequip removes them).
+  // player.setBonuses is kept for the inventory UI (active sets + text).
+  const setResult = ItemSets.computeSetBonuses(player.equipped);
+  for (const key of STAT_KEYS) bonus[key] += _num(setResult.bonus[key], 0);
+  player.setBonuses = setResult.active;
   for (const key of STAT_KEYS) {
     bonus[key] = key === 'maxHp' || key === 'armor' ? Math.round(bonus[key]) : +bonus[key].toFixed(2);
   }
@@ -340,6 +374,9 @@ module.exports = {
   snapshotFields,
   sanitizeItem,
   summarizeStats,
+  // Step 5 (crafting): the Forge mutates equipped items in place (temper /
+  // re-roll), then recomputes through this same path.
+  reapplyGear: _reapplyGear,
   addToInventory,
   equip,
   unequip,

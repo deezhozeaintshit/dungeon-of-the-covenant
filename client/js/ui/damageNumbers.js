@@ -3,17 +3,28 @@
 // pass a projectToScreen(worldPos) -> {x, y} fn at init (e.g. camera
 // projection from the renderer). Without a projector, coords are treated
 // as screen pixels. Zero per-spawn allocation: fixed-size pool.
+//
+// [Step 5] Colorblind mode + text scaling (driven by QualityOfLife):
+// setColorblind(mode) re-maps the two red/green-dependent type colors
+// (heal green, poison green) per ui/theme.js COLORBLIND_PALETTES; every
+// other type already differs in hue/brightness. setTextScale(m) multiplies
+// every drawn number size by 1 / 1.25 / 1.5.
+import { COLORBLIND_PALETTES } from './theme.js';
 
+// Step 4 (phone readability): phys 15 -> 18px on a 1080x2400 phone;
+// miss/dot 13 -> 14px so no damage number sits under the 14px HUD floor.
+// Crit 24px unchanged. Outline scales with size so numbers stay readable
+// against bright and dark backgrounds (dark stroke under every fill).
 const TYPE_STYLE = {
-  phys:  { color: '#ffffff', size: 15, weight: 700 },
+  phys:  { color: '#ffffff', size: 18, weight: 700 },
   crit:  { color: '#ffd700', size: 24, weight: 900 },
   magic: { color: '#b3a6ff', size: 16, weight: 800 },
   fire:  { color: '#ff9a3c', size: 17, weight: 800 },
   frost: { color: '#9adcff', size: 16, weight: 800 },
   poison:{ color: '#a3e635', size: 15, weight: 700 },
   heal:  { color: '#34d399', size: 16, weight: 800, prefix: '+' },
-  miss:  { color: '#9aa3b2', size: 13, weight: 600 },
-  dot:   { color: '#e0aaff', size: 13, weight: 700 },
+  miss:  { color: '#9aa3b2', size: 14, weight: 600 },
+  dot:   { color: '#e0aaff', size: 14, weight: 700 },
 };
 
 const POOL_SIZE = 64;
@@ -30,6 +41,9 @@ export function initDamageNumbers({ projectToScreen = null } = {}) {
     raf: 0,
     lastT: 0,
     dpr: Math.min(2, window.devicePixelRatio || 1),
+    // [Step 5] accessibility state, driven by QualityOfLife.
+    colorblindMode: 'off',
+    textScale: 1,
   };
 
   for (let i = 0; i < POOL_SIZE; i++) {
@@ -67,10 +81,12 @@ export function initDamageNumbers({ projectToScreen = null } = {}) {
       const t = p.life / p.maxLife; // 1 -> 0
       const alpha = t < 0.35 ? t / 0.35 : 1;
       const pop = p.life > p.maxLife - 0.12 ? 1 + (p.maxLife - p.life) * 2.2 : 1;
-      const size = p.style.size * pop;
+      // [Step 5] text scaling multiplies the drawn size.
+      const size = p.style.size * pop * state.textScale;
       ctx.globalAlpha = alpha;
       ctx.font = `${p.style.weight} ${size}px Inter, system-ui, sans-serif`;
-      ctx.lineWidth = 3;
+      // Outline scales with size (~22%): 18px phys -> 4px, 24px crit -> 5px.
+      ctx.lineWidth = Math.max(3, Math.round(size * 0.22));
       ctx.strokeStyle = 'rgba(5,2,10,0.9)';
       ctx.strokeText(p.text, p.x, p.y);
       ctx.fillStyle = p.style.color;
@@ -93,6 +109,26 @@ export function initDamageNumbers({ projectToScreen = null } = {}) {
     setEnabled(v) { state.enabled = !!v; },
     isEnabled() { return state.enabled; },
     setProjector(fn) { projectToScreen = fn; },
+    // [Step 5] Colorblind palette shift (heal/poison only — the types that
+    // rely on a green that red-green-deficient players cannot tell from red).
+    // Verified colors: off heal #34d399 / poison #a3e635; deuteranopia heal
+    // #38bdf8 / poison #c084fc; protanopia heal #0072b2 / poison #cc79a7;
+    // tritanopia heal #009e73 / poison #f0e442 (see ui/theme.js).
+    setColorblind(mode) {
+      const pal = COLORBLIND_PALETTES[mode] || COLORBLIND_PALETTES.off;
+      state.colorblindMode = COLORBLIND_PALETTES[mode] ? mode : 'off';
+      TYPE_STYLE.heal.color = pal.heal;
+      TYPE_STYLE.poison.color = pal.poison;
+    },
+    getColorblind() { return state.colorblindMode; },
+    // [Step 5] HUD text scaling for damage numbers (1 / 1.25 / 1.5).
+    setTextScale(m) {
+      const v = Number(m);
+      state.textScale = [1, 1.25, 1.5].includes(v) ? v : 1;
+    },
+    getTextScale() { return state.textScale; },
+    // Test/verify hook: the live colors of the two re-mapped types.
+    getTypeColor(type) { return (TYPE_STYLE[type] || TYPE_STYLE.phys).color; },
 
     // world: {x, y, z} or {x, y} world coords; amount: number|string
     // type: phys|crit|magic|fire|frost|poison|heal|miss|dot

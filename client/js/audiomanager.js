@@ -3,6 +3,12 @@
 // Phase 3 (Audio Engine): per-biome dark-ambient beds (crypt / cavern / forge / throne_room, instrumental only,
 // never vocals), distance-attenuated positional SFX, master/music/SFX volume buses, mute toggle, settings
 // persistence, visibility-change auto-suspend, and a boss stinger. Zero audio assets - everything is synthesized.
+// [Step 3] Added: synthesized stone footsteps driven by the local player's real movement
+// (entities.playerMeshes via window.gameApp - no new movement system), distance low-pass on
+// positional SFX (volume + air-absorption filter), a combat-intensity layer on the dungeon
+// sequencer (exploration <-> combat, auto-decays after 6 s of quiet), and a movement watcher
+// that keeps the listener position fresh and repairs missed lobby/dungeon/boss music-mode
+// transitions. Footsteps route through the SFX bus; the drone rides the music bus.
 
 export class AudioManager {
   constructor() {
@@ -12,6 +18,12 @@ export class AudioManager {
     this.musicGain = null;
     this.reverbNode = null;
     this.initialized = false;
+    // [Step 2] Lazy-audio gate: the AudioContext + the heavy reverb-impulse
+    // and noise-buffer build in init() must not run before the main menu is
+    // interactive. main.js calls arm() at lobby reveal; until then init()
+    // is a no-op (first-gesture unlocks and NarratorSystem's one-shot
+    // unlock both route through init(), so they are gated too).
+    this._armed = false;
     this.muted = false;
     this.volume = 0.82;      // master
     this.sfxVolume = 0.80;   // sfx bus
@@ -20,6 +32,19 @@ export class AudioManager {
 
     // Per-call SFX bus (used for distance attenuation); falls back to sfxGain.
     this._bus = null;
+
+    // [Step 3] Footsteps / listener / combat-intensity state.
+    this._listener = null;          // { x, z } world pos of the local player, refreshed by the movement watcher
+    this._combatIntensity = false;  // dungeon combat layer: exploration <-> combat
+    this._lastCombatAt = 0;         // _now() timestamp of the last combat SFX
+    this._footstepAccum = 0;        // world units travelled since the last footstep
+    this._lastFootstepAt = 0;
+    this._lastStepPos = null;       // { x, z } local-player pos at the last watcher tick
+    this._movementTimer = null;
+    this._leftFoot = false;         // alternate feet for a subtle stereo sway
+    // Debug counters (headless-verifiable state; no audio output needed to inspect).
+    this.debugStats = { footsteps: 0, positionalPlayed: 0 };
+    this._lastDistanceFilterFreq = null;
 
     // Orchestral Sequencer State
     this.musicPlaying = false;
@@ -62,7 +87,8 @@ export class AudioManager {
 
   setupAutoUnlock() {
     // MUST NOT autoplay-block: the AudioContext is created lazily on the first
-    // real user gesture, then the ambient bed starts.
+    // real user gesture, then the ambient bed starts. [Step 2] init() is
+    // arm-gated, so gestures before the menu is interactive do nothing here.
     const unlock = () => {
       this.init();
       this.resume();
@@ -94,7 +120,17 @@ export class AudioManager {
     }
   }
 
+  // [Step 2] Arm the audio engine for lazy init. Called by main.js when
+  // the lobby becomes interactive. Until armed, init() is a no-op, so no
+  // AudioContext, reverb impulse, or noise buffer is built during boot or
+  // while the loading screen is up — audio starts on the first gesture
+  // after the menu is interactive (or on dungeon entry via startAmbient).
+  arm() {
+    this._armed = true;
+  }
+
   init() {
+    if (!this._armed) return; // lazy: no AudioContext before menu interactive
     if (this.initialized) return;
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -134,6 +170,11 @@ export class AudioManager {
       this.noiseBuffer = this.createNoiseBuffer(2.5);
 
       this.initialized = true;
+
+      // [Step 3] Start the movement watcher: footsteps, listener tracking,
+      // combat-intensity decay, and music-mode repair. Cheap (one 100 ms
+      // interval, a few property reads) - far under the 2 ms/frame budget.
+      this._startMovementWatcher();
     } catch (e) {
       console.error('AudioManager initialization error:', e);
     }
@@ -216,6 +257,132 @@ export class AudioManager {
 
   setMusicMode(mode) {
     this.musicMode = mode || 'dungeon';
+  }
+
+  // ------------------------------------------------------------------
+  // [Step 3] Combat-intensity layer + listener tracking + movement watcher
+  // ------------------------------------------------------------------
+  _now() {
+    if (typeof performance !== 'undefined' && performance.now) return performance.now();
+    return Date.now();
+  }
+
+  // Explicit combat-intensity switch (for a future main.js call site).
+  // Also driven automatically: any combat SFX while in dungeon mode raises
+  // it, and the movement watcher drops it after 6 s without combat audio.
+  setCombatIntensity(active) {
+    this._combatIntensity = !!active;
+    if (active) this._lastCombatAt = this._now();
+  }
+
+  // Listener position (world x/z of the local player). Refreshed every
+  // 100 ms by the movement watcher; playSFXAt() attenuates against it.
+  setListenerPosition(x, z) {
+    if (typeof x === 'number' && typeof z === 'number') this._listener = { x, z };
+  }
+
+  // Positional SFX from world coordinates, attenuated against the tracked
+  // listener. Falls back to full-volume non-positional playback until the
+  // listener is known (e.g. before first dungeon entry).
+  playSFXAt(type, sx, sz, extraOptions = {}) {
+    if (this._listener) {
+      const d = Math.hypot((sx || 0) - this._listener.x, (sz || 0) - this._listener.z);
+      this.playSFX(type, { ...extraOptions, distance: d, maxDistance: extraOptions.maxDistance || 40 });
+    } else {
+      this.playSFX(type, extraOptions);
+    }
+  }
+
+  _startMovementWatcher() {
+    if (this._movementTimer) return;
+    this._movementTimer = setInterval(() => {
+      try { this._movementTick(); } catch (_) { /* watcher must never throw into the game loop */ }
+    }, 100);
+  }
+
+  // Repairs music-mode transitions main.js sometimes misses, without
+  // fighting the transitions it does drive:
+  // - lobby/in_room -> 'lobby' (enterDungeon() never sets a mode; the
+  //   dungeon_started handler only restarts the ambient bed).
+  // - dungeon + mode still 'lobby' -> 'dungeon' (procedural_floor_generated
+  //   usually does this, but not on every entry path).
+  // - victory/defeat + mode 'boss' -> 'dungeon' (boss music must not keep
+  //   pounding over the victory podium).
+  // Boss mode while in the dungeon is left alone - main.js drives it
+  // per-frame from the live boss HUD.
+  _syncMusicModeToGameState(gs) {
+    if (gs === 'lobby' || gs === 'in_room') {
+      if (this.musicMode !== 'lobby') this.musicMode = 'lobby';
+    } else if (gs === 'dungeon') {
+      if (this.musicMode === 'lobby') this.musicMode = 'dungeon';
+    } else if (gs === 'victory' || gs === 'defeat') {
+      if (this.musicMode === 'boss') this.musicMode = 'dungeon';
+    }
+  }
+
+  // 100 ms poll of the live game object. Reads only - no movement system
+  // is invented here. Player group: entities.playerMeshes (Map, id ->
+  // THREE.Group), local id: gameApp.localPlayerId, movement flag:
+  // group.userData.isMoving (set by entities.syncPlayers per network
+  // tick), airborne height: group.userData.jumpHeight.
+  _movementTick() {
+    const app = (typeof window !== 'undefined' && window.gameApp) || null;
+    if (!app) return;
+    const gs = app.gameState;
+    this._syncMusicModeToGameState(gs);
+
+    // Combat layer decays after 6 s without a combat sound.
+    if (this._combatIntensity && this._now() - this._lastCombatAt > 6000) {
+      this._combatIntensity = false;
+    }
+
+    if (gs !== 'dungeon') {
+      this._lastStepPos = null;
+      this._footstepAccum = 0;
+      return;
+    }
+
+    let group = null;
+    try {
+      group = app.entities && app.entities.playerMeshes
+        ? app.entities.playerMeshes.get(app.localPlayerId)
+        : null;
+    } catch (_) { group = null; }
+    if (!group || !group.position) return;
+
+    // Keep the positional-SFX listener glued to the local player.
+    this._listener = { x: group.position.x, z: group.position.z };
+
+    const px = group.position.x;
+    const pz = group.position.z;
+    if (!this._lastStepPos) {
+      this._lastStepPos = { x: px, z: pz };
+      return;
+    }
+    // Clamp per-tick delta so a lerp snap / teleport / dash never dumps a
+    // burst of steps at once. Fastest legit speed is ~9.3 u/s
+    // (rogue 5.8 x overdrive 1.22 x airborne 1.32) = <1 u per 100 ms tick.
+    const d = Math.min(Math.hypot(px - this._lastStepPos.x, pz - this._lastStepPos.z), 1.2);
+    this._lastStepPos = { x: px, z: pz };
+
+    const moving = !!(group.userData && group.userData.isMoving);
+    const airborne = (group.userData && group.userData.jumpHeight) > 0.3;
+    if (!moving || airborne) {
+      this._footstepAccum = 0;
+      return;
+    }
+    this._footstepAccum += d;
+
+    // One step per ~2.0 world units. At the 4.5-5.8 u/s walk speeds
+    // (server/game/Room.js CLASS_CONFIGS) that is ~2.3-2.9 steps/s, with a
+    // 300 ms floor so network jitter can never machine-gun footsteps.
+    const STRIDE = 2.0;
+    const MIN_GAP_MS = 300;
+    if (this._footstepAccum >= STRIDE && this._now() - this._lastFootstepAt >= MIN_GAP_MS) {
+      this._footstepAccum -= STRIDE;
+      this._lastFootstepAt = this._now();
+      this.playFootstepSFX();
+    }
   }
 
   // ------------------------------------------------------------------
@@ -431,12 +598,16 @@ export class AudioManager {
   tickMusicSequencer(step) {
     const now = this.ctx.currentTime;
     const isBoss = this.musicMode === 'boss';
+    // [Step 3] Combat layer: dungeon combat is boss-lite — denser bass,
+    // extra toms, louder everything — but below boss intensity. Lobby and
+    // boss modes are untouched (boss is already the max layer).
+    const inCombat = !isBoss && this._combatIntensity && this.musicMode === 'dungeon';
     const pal = this._biomePalettes[this.biome] || this._biomePalettes.crypt;
     const s = step % 32;
-    const intensity = isBoss ? 1.25 : 1.0;
+    const intensity = isBoss ? 1.25 : (inCombat ? 1.15 : 1.0);
 
     // 1. Cello / Contrabass Driving Ostinato
-    if (s % 2 === 0 || isBoss) {
+    if (s % 2 === 0 || isBoss || inCombat) {
       this.playCelloNote(pal.bass[s], now, isBoss ? 0.20 : pal.bassDur, (isBoss ? 0.22 : pal.bassGain) * intensity);
     }
 
@@ -460,6 +631,10 @@ export class AudioManager {
     }
     if (isBoss && s % 2 === 1) {
       this.playWarTom(now, 90, 0.12);
+    }
+    // [Step 3] Combat layer: off-beat toms while fighting (below boss density).
+    if (inCombat && s % 2 === 1) {
+      this.playWarTom(now, 100, 0.09);
     }
 
     // 5. Biome signature extras (cavern drips / forge anvil ticks)
@@ -645,17 +820,36 @@ export class AudioManager {
     this.resume();
     if (!this.initialized || this.muted || !this.ctx) return;
 
-    // Distance attenuation: sounds far from the listener get quieter, and
-    // sounds beyond maxDistance are skipped entirely.
+    // Distance attenuation: sounds far from the listener get quieter AND
+    // duller (air absorbs highs), and sounds beyond maxDistance are
+    // skipped entirely. [Step 3] The low-pass is new - before this, only
+    // the gain fell off, so a distant explosion still sounded close.
     this._bus = this.sfxGain;
     let attenuationBus = null;
+    let attenuationFilter = null;
     if (options && typeof options.distance === 'number') {
-      const scalar = this._attenuation(options.distance, options.maxDistance || 40);
+      const maxD = options.maxDistance || 40;
+      const scalar = this._attenuation(options.distance, maxD);
       if (scalar <= 0.001) { this._bus = null; return; }
       attenuationBus = this.ctx.createGain();
       attenuationBus.gain.value = scalar;
-      attenuationBus.connect(this.sfxGain);
+      attenuationFilter = this.ctx.createBiquadFilter();
+      attenuationFilter.type = 'lowpass';
+      // 16 kHz up close, ~500 Hz at max range (exponential air-absorption curve).
+      attenuationFilter.frequency.value = this._distanceFilterFreq(options.distance, maxD);
+      this._lastDistanceFilterFreq = attenuationFilter.frequency.value;
+      this.debugStats.positionalPlayed++;
+      attenuationBus.connect(attenuationFilter);
+      attenuationFilter.connect(this.sfxGain);
       this._bus = attenuationBus;
+    }
+
+    // [Step 3] Combat SFX marks combat activity: the dungeon sequencer
+    // raises its combat layer, which decays after 6 s of quiet.
+    const COMBAT_SFX = ['attack', 'hit', 'hurt', 'kill', 'spell', 'explosion', 'fireball', 'frost', 'bone', 'jump_slam'];
+    if (COMBAT_SFX.indexOf(type) !== -1) {
+      this._lastCombatAt = this._now();
+      if (this.musicMode === 'dungeon') this._combatIntensity = true;
     }
 
     const now = this.ctx.currentTime;
@@ -673,6 +867,9 @@ export class AudioManager {
         break;
       case 'dash':
         this.playDashWhooshSFX(now);
+        break;
+      case 'footstep':
+        this.playFootstepSFX();
         break;
       case 'hit':
         this.playMeatArmorHitSFX(now);
@@ -738,8 +935,19 @@ export class AudioManager {
     // so a later direct recipe call can't inherit stale attenuation.
     this._bus = null;
     if (attenuationBus) {
-      setTimeout(() => { try { attenuationBus.disconnect(); } catch (_) {} }, 3000);
+      setTimeout(() => {
+        try { attenuationBus.disconnect(); } catch (_) {}
+        try { if (attenuationFilter) attenuationFilter.disconnect(); } catch (_) {}
+      }, 3000);
     }
+  }
+
+  // [Step 3] Distance low-pass curve: 16 kHz at the listener, ~500 Hz at
+  // maxDistance. Kept as a method so headless probes can verify the curve
+  // without audio output.
+  _distanceFilterFreq(distance, maxDistance = 40) {
+    const t = Math.min(1, Math.max(0, (distance || 0) / maxDistance));
+    return 16000 * Math.pow(500 / 16000, t);
   }
 
   // Boss stinger: sub drop + dissonant brass cluster swell + war drums + dark choir.
@@ -907,6 +1115,52 @@ export class AudioManager {
     this.playPartial(540, 180, now, 0.18, 'sine', 0.20);
   }
 
+  // [Step 3] FOOTSTEPS — synthesized stone boot-fall. No surface system
+  // exists in the dungeon (no floor-material data anywhere in client/ or
+  // server/), so there is one stone recipe: low boot thud + short low-pass
+  // grit burst + faint scuff, with per-step pitch/volume randomization and
+  // alternating left/right stereo sway. The forge biome adds a faint iron
+  // ring (stone + metal floor). Routes through the SFX bus, so the SFX
+  // slider and mute toggle govern it; silent when idle because the
+  // movement watcher only calls it while group.userData.isMoving is true.
+  // Cadence comes from real distance travelled (~2.0 world units/step),
+  // not a timer, so walk speed changes (class speeds 4.5-5.8 u/s, oath /
+  // overdrive multipliers) change the step rate naturally.
+  playFootstepSFX() {
+    if (!this.initialized || this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    this._leftFoot = !this._leftFoot;
+    const pitch = 0.90 + Math.random() * 0.20; // +/-10% per step
+    const vol = 0.85 + Math.random() * 0.30;   // +/-15% per step
+
+    // Alternate feet across the stereo field, quietly.
+    let panner = null;
+    if (typeof this.ctx.createStereoPanner === 'function') {
+      panner = this.ctx.createStereoPanner();
+      panner.pan.value = this._leftFoot ? -0.14 : 0.14;
+      panner.connect(this.sfxGain);
+      this._bus = panner;
+    }
+    try {
+      // Boot thud on cold stone
+      this.playPartial(95 * pitch, 42, now, 0.09, 'sine', 0.20 * vol);
+      // Short grit burst as the sole scrapes stone
+      this.playFilteredNoise(now, 0.08, 'lowpass', 320 * pitch, 120, 1.0, 0.22 * vol);
+      // Faint high scuff transient
+      this.playFilteredNoise(now, 0.03, 'bandpass', 1700 * pitch, 1700 * pitch, 1.5, 0.05 * vol);
+      // Forge floors ring faintly of iron
+      if (this.biome === 'forge') {
+        this.playPartial(1240 * pitch, 1180, now, 0.06, 'sine', 0.045 * vol);
+      }
+    } finally {
+      this._bus = null;
+      if (panner) {
+        setTimeout(() => { try { panner.disconnect(); } catch (_) {} }, 500);
+      }
+    }
+    this.debugStats.footsteps++;
+  }
+
   // 4. MEAT / BONE / ARMOR IMPACT & KILL SOUNDS
   playMeatArmorHitSFX(now) {
     // Visceral weapon-on-armor/flesh impact crunch (NO sine beep!)
@@ -1045,6 +1299,10 @@ export class AudioManager {
 
   destroy() {
     this.stopAmbient();
+    if (this._movementTimer) {
+      clearInterval(this._movementTimer);
+      this._movementTimer = null;
+    }
     if (this._visibilityHandler && typeof document !== 'undefined' && document.removeEventListener) {
       try { document.removeEventListener('visibilitychange', this._visibilityHandler); } catch (_) {}
       this._visibilityHandler = null;

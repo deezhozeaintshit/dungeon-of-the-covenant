@@ -5,7 +5,65 @@
 const $ = (id) => document.getElementById(id);
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 
+// Step 4 (phone-first readability): the HUD sizes live in style.css,
+// which this workstream does not own — enforce the readable-on-a-phone
+// floor from here. Before: HUD text ran 8.8–13.6px (skill labels 8.8px,
+// vitals 10.6px, quest banner 10.2px, toasts 12.8px), HP bar 20px / mana
+// 14px tall. After: no in-play HUD text under 14px, HP 24px / mana 18px,
+// boss bar 20px, stronger text shadows so white text survives bright light.
+const HUD_READABILITY_STYLE_ID = 'dotc-step4-hud';
+const HUD_READABILITY_CSS = [
+  '/* Step 4: 14px HUD text floor + larger vitals (phone readability) */',
+  '#game-hud .vitals-text{font-size:14px!important;text-shadow:0 1px 3px #000,0 0 8px rgba(0,0,0,.9)!important}',
+  '#game-hud .hp-track{height:24px!important}',
+  '#game-hud .mana-track{height:18px!important}',
+  '#game-hud .boss-hp-text{font-size:14px!important;text-shadow:0 1px 3px #000,0 0 8px rgba(0,0,0,.9)!important}',
+  '#game-hud .boss-hp-track{height:20px!important}',
+  '#game-hud .phase-tag{font-size:14px!important}',
+  '#game-hud .portrait-name{font-size:14px!important}',
+  '#game-hud .horn-label{font-size:14px!important}',
+  '#game-hud #hero-status-pill{font-size:14px!important}',
+  '#game-hud .kill-entry{font-size:14px!important}',
+  '#game-hud #hud-quest-banner{font-size:14px!important}',
+  '#game-hud #btn-min-quest{font-size:14px!important;min-height:44px!important}',
+  '#game-hud .event-toast{font-size:14px!important}',
+  '#game-hud .buff-icon{width:44px!important;height:44px!important}',
+  '#game-hud .buff-icon .buff-timer{font-size:14px!important}',
+  '#game-hud #minimap-zone-label{font-size:14px!important}',
+  '#game-hud .cam-controls button{font-size:14px!important}',
+  '#game-hud #btn-generate-floor,#game-hud #btn-min-right-stack{font-size:14px!important}',
+  '#game-hud #proc-floor-title,#game-hud #proc-biome-name,#game-hud #proc-hex-anomaly,#game-hud #proc-hex-desc,#game-hud #proc-seed-val{font-size:14px!important}',
+  '#game-hud #hud-relics-summary{font-size:14px!important}',
+  '#game-hud #btn-min-party{font-size:14px!important;min-height:44px!important}',
+  '#game-hud .skill-label{font-size:14px!important}',
+  '#game-hud .skill-cooldown-overlay{font-size:14px!important}',
+  '#game-hud .tac-btn{font-size:14px!important}',
+  '#game-hud #btn-min-tactical{font-size:14px!important}',
+  '#game-hud .ping-btn{font-size:14px!important}',
+  '#game-hud .secret-stamp{font-size:14px!important}',
+  '#game-hud .card-blurb{font-size:14px!important}',
+  '#game-hud .forge-btn{font-size:14px!important}',
+  '#game-hud #secret-desc{font-size:14px!important}',
+  '#game-hud .secret-reward{font-size:14px!important}',
+  '#game-hud .secret-label{font-size:14px!important}',
+  '#game-hud #gamepad-hud-badge{font-size:14px!important}',
+  '#game-hud .boss-min-btn{font-size:14px!important}',
+  // Minimap must not cover the action: cap it well clear of the
+  // bottom-right ability arc and the top bar on narrow phones.
+  '#game-hud #dungeon-minimap{max-width:32vw!important;max-height:32vw!important}',
+].join('\n');
+
+function injectHudReadability() {
+  if (typeof document === 'undefined') return;
+  if (document.getElementById(HUD_READABILITY_STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = HUD_READABILITY_STYLE_ID;
+  style.textContent = HUD_READABILITY_CSS;
+  document.head.appendChild(style);
+}
+
 export function initHUD({ game } = {}) {
+  injectHudReadability();
   const api = {};
 
   // ---- Player vitals (HP / mana bars, bottom-left) ----

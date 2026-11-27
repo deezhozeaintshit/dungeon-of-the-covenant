@@ -26,6 +26,12 @@ let batchingEnabled = true;
 export function setBatchingEnabled(on) { batchingEnabled = !!on; }
 export function isBatchingEnabled() { return batchingEnabled; }
 
+// Parts smaller than this never cast shadows (Step 2): the tightened
+// ±35u shadow frustum wastes texels on sub-0.5u geometry, and small
+// merged parts were previously promoting whole material buckets into
+// casters via the castShadow union below.
+const SHADOW_MIN_R = 0.5;
+
 export function batchStaticMeshes(root, opts = {}) {
   const exclude = opts.exclude || (() => false);
   root.updateMatrixWorld(true);
@@ -38,14 +44,20 @@ export function batchStaticMeshes(root, opts = {}) {
     const m = next.value;
     const parent = m.parent;
     const geo = m.geometry.clone().applyMatrix4(m.matrixWorld);
+    // World-space radius (bounding sphere is in world units after the
+    // matrix bake above).
+    geo.computeBoundingSphere();
+    const radius = geo.boundingSphere ? geo.boundingSphere.radius : Infinity;
     const key = m.material.uuid;
     let b = buckets.get(key);
     if (!b) {
       b = { material: m.material, items: [], castShadow: false, receiveShadow: false };
       buckets.set(key, b);
     }
-    b.items.push({ mesh: m, parent, geo });
-    b.castShadow = b.castShadow || m.castShadow;
+    b.items.push({ mesh: m, parent, geo, radius });
+    // Only a mesh big enough to read in the shadow map may promote its
+    // material bucket into a caster.
+    b.castShadow = b.castShadow || (m.castShadow && radius >= SHADOW_MIN_R);
     b.receiveShadow = b.receiveShadow || m.receiveShadow;
     parent.remove(m);
   }
@@ -56,6 +68,8 @@ export function batchStaticMeshes(root, opts = {}) {
     if (b.items.length === 1) {
       // Singleton: nothing to gain, restore the original.
       const it0 = b.items[0];
+      // ...but still strip the shadow flag from a sub-0.5u mesh.
+      if (it0.radius < SHADOW_MIN_R) it0.mesh.castShadow = false;
       it0.parent.add(it0.mesh);
       it0.geo.dispose();
       restoredMeshes++;

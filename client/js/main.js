@@ -15,7 +15,7 @@ import { InAppPurchaseManager } from './inapppurchase.js?v=9.0';
 import { CosmeticShopUI } from './cosmeticShopUI.js?v=9.0';
 import { AchievementSystem } from './achievementsystem.js?v=9.0';
 import { SaveSystem } from './savesystem.js?v=9.0';
-import { TutorialSystem } from './tutorialsystem.js?v=9.0';
+import { TutorialSystem, DEFAULT_TUTORIAL_STEPS } from './tutorialsystem.js?v=9.0';
 // --- upgrade tracks integration (2026-09-25) ---
 import { initCharacterRimLight } from './characterLighting.js?v=9.0';
 import { setDamageListener } from './characterAnimation.js?v=9.0';
@@ -54,6 +54,8 @@ import { initRiftUI } from './ui/riftUI.js';
 import { initCovenUI } from './ui/covenUI.js';
 // Phase 3: server-authoritative loot inventory + equipment panel (workstream 2).
 import { initInventoryPanel } from './ui/inventory.js';
+// [Step 5] Achievements panel (progress + claimable shard/title rewards).
+import { initAchievementsPanel } from './ui/achievementsPanel.js';
 
 const _projV = new THREE.Vector3(); // shared projector scratch vector
 
@@ -172,10 +174,30 @@ class GameApp {
     this.gameState = 'lobby'; // lobby, in_room, dungeon, victory, defeat
     this.container = document.getElementById('canvas-container');
 
+    // [Step 2] Staged-boot state (see _boot3D / _maybeRevealLobby).
+    this._threeDReady = false;
+    this._wsConnected = false;
+    this._lobbyRevealed = false;
+    this._loopStarted = false;
+    this._bootProgress = 0;
+    this._revealFallbackFired = false;
+    this._revealFallbackTimer = null;
+    // [Step 2] Boot asset gate: the lobby waits for the LoadingManager
+    // queue (dungeon GLB props) to settle so the bar shows real filenames.
+    this._assetsSeen = false;
+    this._assetsSettled = false;
+
     // Initialize AAA systems
     this.audio = new AudioManager();
     this.iap = new InAppPurchaseManager();
     this.achievements = new AchievementSystem();
+    // [Step 5] Register the 15 shipped achievements before loading saved
+    // progress (loadProgress marks unlocked flags against the registry).
+    this.achievements.registerDefaults();
+    this.achievements.setRewardHandler((reward, def) => this.grantAchievementReward(reward, def));
+    // [Step 5] Per-run achievement counters (reset on dungeon entry).
+    this._runDeaths = 0;
+    this._maxGoldSeen = 0;
     this.saveSystem = new SaveSystem();
     this.tutorial = new TutorialSystem(this);
 
@@ -196,21 +218,34 @@ class GameApp {
         if (this.gameState === 'dungeon' && this.network) {
           this.network.sendInput({ movement: vec, rotation: rot });
         }
+        // [Step 5] Tutorial: real movement completes the move step.
+        if (this.gameState === 'dungeon' && vec && (vec.x !== 0 || vec.z !== 0)) {
+          this.tutorial.emit('moved');
+        }
       },
       onAction: (action, targetPos, rotation, targetId) => {
         if (this.gameState === 'dungeon' && this.network) {
           this.playActionSFX(action);
           this.network.sendInput({ action, targetPos, rotation, targetId });
+          // [Step 5] Tutorial: real attack / ability use advances the steps.
+          if (action === 'attack') this.tutorial.emit('attacked');
+          else if (action === 'skill1' || action === 'skill2' || action === 'skill3') {
+            this.tutorial.emit('ability_used');
+          }
           // [Phase4-WS5] Optimistic touch cooldown sweep (fills tap-to-snapshot gap).
           this.touchControls?.markActionFired(action);
 
           // Only trigger weapon swing animation & slash arc on combat attacks/skills (not jump or loot)
           if (action !== 'jump' && action !== 'loot' && action !== 'dash' && this.entities && this.combat) {
-            this.entities.triggerAttackAnimation(this.localPlayerId);
+            // Step 4: skills are heavy swings (slower attack, harder lunge,
+            // wide gold slash); the basic attack stays light.
+            const heavy = action !== 'attack';
+            this.entities.triggerAttackAnimation(this.localPlayerId, { heavy });
             const localMesh = this.entities.playerMeshes.get(this.localPlayerId);
             if (localMesh) {
               const rot = rotation !== undefined ? rotation : localMesh.rotation.y;
-              this.combat.spawnAttackSlash(localMesh.position.x, localMesh.position.z, rot);
+              if (heavy) this.combat.spawnHeavySlash(localMesh.position.x, localMesh.position.z, rot);
+              else this.combat.spawnAttackSlash(localMesh.position.x, localMesh.position.z, rot);
             }
           }
         }
@@ -275,193 +310,367 @@ class GameApp {
         }
       }
     });
-    // Boot: loading screen first; lobby reveals on server connect
+    // Boot: loading screen first; lobby reveals when the staged 3D boot is
+    // done AND the server link is up (see _maybeRevealLobby).
     this.ui.screens.loading.show();
-    this.ui.screens.loading.setProgress(8, 'Waking the dungeon…');
+    this._setBootProgress(8, 'Waking the dungeon…');
     this.ui.screens.loading.startTips();
+    this._installAssetProgressHook();
+    // 2. Initialize 3D WebGL Subsystems (staged, async — see _boot3D).
+    this._boot3D();
+    // Fallback: never trap the player on the loader if the server link is
+    // down — reveal the menu once 3D is ready, badge shows Reconnecting.
+    this._revealFallbackTimer = setTimeout(() => {
+      this._revealFallbackFired = true;
+      this._assetsSettled = true;
+      this._maybeRevealLobby();
+    }, 15000);
+  }
 
-    // 2. Initialize 3D WebGL Subsystems
+
+  // [Step 2] Staged 3D boot. The 3D subsystems + lobby UI panels that used
+  // to construct synchronously in the constructor now build in stages with
+  // a rAF yield between stages, so the loading bar repaints with REAL
+  // progress instead of sitting frozen at 8%. Construction ORDER is
+  // unchanged from the old constructor block — only the timing moved. The
+  // render loop starts at the end, and the lobby reveals (see
+  // _maybeRevealLobby) only once this is done.
+  async _boot3D() {
     try {
-      this.container = document.getElementById('canvas-container');
-      this.renderer = new GameRenderer(this.container);
-      this.dungeon = new DungeonBuilder(this.renderer.scene);
-      this.entities = new EntityManager(this.renderer.scene);
-      // characters track: rim-light rig + PBR env reflections (characters only)
-      initCharacterRimLight(this.renderer.scene, this.renderer.camera);
-      this.renderer.camera.layers.enable(1); // rim light lives on layer 1
-      if (typeof this.entities.setRenderer === 'function') {
-        this.entities.setRenderer(this.renderer.renderer);
-      }
-      this.combat = new CombatVisuals(this.renderer.scene);
-      // Phase 3: floor-loot visuals only (drops are server-decided;
-      // inventory/equip UI lives in ui/inventory.js).
-      this.loot = new LootSystem(this.renderer.scene);
-      // Phase 3 (workstream 3): game feel — pooled VFX engine, perf monitor,
-      // QoL settings. All real-event driven; zero per-frame allocation.
-      this.feelFX = new EnhancedCombatVFX(this.renderer.scene);
-      this.perfMonitor = new PerformanceMonitor();
-      this.perfMonitor.start();
-      // Phase 4 (workstream 6: PERFORMANCE PASS): distance-LOD tiers for
-      // enemies (+ far-tier impostor for the Cinder Thrall GLB). Static prop
-      // InstancedMesh batching is on by default inside PropPlacer.
-      this.lodManager = new LODManager();
-      if (this.entities && typeof this.entities.setLodManager === 'function') {
-        this.entities.setLodManager(this.lodManager);
-      }
-      this.qol = new QualityOfLife(this);
-      this.qol.loadSettings();
-      // prefers-reduced-motion: OS-level signal disables shake + hit-stop
-      // unless the player explicitly overrode the setting before.
-      if (!localStorage.getItem('rpg_qol_settings') &&
-          window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        this.qol.features.reducedMotion = true;
-      }
-      this.renderer.setReducedMotion(!!this.qol.features.reducedMotion);
-      this._wireFeelHooks();
-    } catch (err) {
-      console.error('3D Renderer initialization error:', err);
-    }
+      try {
+        // Stage 1 — renderer.
+        this._setBootProgress(14, 'Kindling the renderer…');
+        this.container = document.getElementById('canvas-container');
+        this.renderer = new GameRenderer(this.container);
+        await this._nextFrame();
 
-    // Phase 2: enemy telegraph / spawn / boss-phase visuals (workstream 2).
+        // Stage 2 — dungeon geometry (the synchronous zone build inside
+        // DungeonBuilder) + the async GLB prop loads it kicks off. True
+        // per-zone chunking needs dungeon.js edits (out of scope for this
+        // step); the yields here keep the bar painting between subsystems
+        // and the GLB props already load async via GLTFLoader.
+        this._setBootProgress(30, 'Raising the citadel walls…');
+        this.dungeon = new DungeonBuilder(this.renderer.scene);
+        await this._nextFrame();
+
+        // Stage 3 — entities, combat, loot.
+        this._setBootProgress(40, 'Summoning heroes…');
+        this.entities = new EntityManager(this.renderer.scene);
+        // characters track: rim-light rig + PBR env reflections (characters only)
+        initCharacterRimLight(this.renderer.scene, this.renderer.camera);
+        this.renderer.camera.layers.enable(1); // rim light lives on layer 1
+        if (typeof this.entities.setRenderer === 'function') {
+          this.entities.setRenderer(this.renderer.renderer);
+        }
+        this.combat = new CombatVisuals(this.renderer.scene);
+        // Phase 3: floor-loot visuals only (drops are server-decided;
+        // inventory/equip UI lives in ui/inventory.js).
+        this.loot = new LootSystem(this.renderer.scene);
+        await this._nextFrame();
+
+        // Stage 4 — game feel, perf monitor, LOD, QoL.
+        this._setBootProgress(48, 'Sharpening blades…');
+        // Phase 3 (workstream 3): game feel — pooled VFX engine, perf monitor,
+        // QoL settings. All real-event driven; zero per-frame allocation.
+        this.feelFX = new EnhancedCombatVFX(this.renderer.scene);
+        this.perfMonitor = new PerformanceMonitor();
+        this.perfMonitor.start();
+        // Phase 4 (workstream 6: PERFORMANCE PASS): distance-LOD tiers for
+        // enemies (+ far-tier impostor for the Cinder Thrall GLB). Static prop
+        // InstancedMesh batching is on by default inside PropPlacer.
+        this.lodManager = new LODManager();
+        if (this.entities && typeof this.entities.setLodManager === 'function') {
+          this.entities.setLodManager(this.lodManager);
+        }
+        // Step 4: inject feelFX directly so the low-health vignette no
+        // longer depends on the window.gameApp fallback.
+        if (this.entities && typeof this.entities.setFeelFX === 'function') {
+          this.entities.setFeelFX(this.feelFX);
+        }
+        this.qol = new QualityOfLife(this);
+        this.qol.loadSettings();
+        // prefers-reduced-motion: OS-level signal disables shake + hit-stop
+        // unless the player explicitly overrode the setting before.
+        if (!localStorage.getItem('rpg_qol_settings') &&
+            window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+          this.qol.features.reducedMotion = true;
+        }
+        this.renderer.setReducedMotion(!!this.qol.features.reducedMotion);
+        this._wireFeelHooks();
+      } catch (err) {
+        console.error('3D Renderer initialization error:', err);
+      }
+      await this._nextFrame();
+
+      // Phase 2: enemy telegraph / spawn / boss-phase visuals (workstream 2).
+      this._setBootProgress(55, 'Binding the covenant…');
+      try {
+        this.enemyVisuals = new EnemyVisuals(this.renderer.scene, {
+          getMobMesh: (id) => (this.entities && this.entities.mobMeshes ? this.entities.mobMeshes.get(id) : null)
+        });
+      } catch (err) {
+        console.warn('[Phase2] EnemyVisuals init failed:', err);
+        this.enemyVisuals = null;
+      }
+      await this._nextFrame();
+
+      // Phase 3: fog-of-war minimap (workstream 4). Subscribes to
+      // objectives_update itself; reset on new procedural floors.
+      try {
+        this.minimap = new MinimapEnhanced(document.getElementById('dungeon-minimap'), {
+          network: this.network
+        });
+        document.getElementById('btn-minimap-toggle')?.addEventListener('click', () => {
+          if (this.minimap) this.minimap.toggle();
+        });
+      } catch (err) {
+        console.warn('[Phase3] Minimap init failed:', err);
+        this.minimap = null;
+      }
+
+      // Lobby UI panels (DOM + network; no 3D dependency, but they used to
+      // construct after the 3D block, so they stay in that order here).
+      this._setBootProgress(60, 'Reading the covenant ledger…');
+
+      // Phase 2: level-up choices, skill tree, death-respawn (workstream 5).
+      this.levelUpModal = initLevelUpModal({
+        onPick: (abilityId) => { if (this.network) this.network.send({ type: 'ability_pick', abilityId }); }
+      });
+      this.skillTreePanel = initSkillTreePanel({
+        onSpend: (abilityId) => { if (this.network) this.network.send({ type: 'skill_tree_spend', abilityId }); }
+      });
+      bindRespawnButton({
+        onRequest: () => { if (this.network) this.network.send({ type: 'respawn_request' }); }
+      });
+
+      // Phase 2: oath shrines + modal (workstream 6). The module's ws handlers
+      // subscribe as secondary listeners so the main callback map stays intact.
+      this.oathUI = initOathModal({
+        network: this.network,
+        hud: this.ui && this.ui.hud,
+        scene: this.renderer ? this.renderer.scene : null,
+        getLocalPlayerId: () => this.localPlayerId
+      });
+      if (this.oathUI && this.oathUI.handlers && this.network) {
+        for (const [type, cb] of Object.entries(this.oathUI.handlers)) {
+          this.network.on(type, (msg) => cb(msg));
+        }
+      }
+
+      // Phase 3 meta-progression (workstream 5): persistent account ranks +
+      // Covenant Vault unlockables. Server-authoritative; the client only
+      // renders state and sends itemIds for purchases.
+      this.metaUI = initMetaProgression({
+        network: this.network,
+        hud: this.ui && this.ui.hud,
+        getAuthToken: () => this.authToken,
+        getLocalPlayerId: () => this.localPlayerId,
+        onState: () => this.applyMetaClassLocks(),
+        onClaim: () => this.audio.playSFX('powerup')
+      });
+      if (this.metaUI && this.metaUI.handlers && this.network) {
+        for (const [type, cb] of Object.entries(this.metaUI.handlers)) {
+          this.network.on(type, (msg) => cb(msg));
+        }
+      }
+      this.metaUI.refresh();
+
+      // Phase 4 seasons + battle pass (workstream 1): daily-delve banner,
+      // season pass panel, weekly leaderboards. Server-authoritative; every
+      // pass reward is a cosmetic — never pay-to-win.
+      this.seasonUI = initSeasonPass({
+        network: this.network,
+        hud: this.ui && this.ui.hud,
+        getAuthToken: () => this.authToken,
+        getPlayerName: () => (document.getElementById('player-name-input') || {}).value || 'Hero',
+        getChosenClass: () => this.selectedClass || 'juggernaut',
+        mergeCosmeticDefs: (defs) => {
+          const ent = this.app && this.app.entities;
+          if (!ent) return;
+          if (!(ent.cosmeticDefs instanceof Map)) ent.cosmeticDefs = new Map();
+          for (const d of defs) ent.cosmeticDefs.set(d.id, d);
+        },
+        onClaim: () => { if (this.audio && this.audio.playSFX) this.audio.playSFX('powerup'); }
+      });
+      this.seasonUI.refresh();
+
+      // Phase 4 Endless Rift (workstream 4): rift gate portal + in-rift HUD.
+      // Server-authoritative: the client renders state and sends { tier,
+      // payment } only — affixes, scaling, and unlocks come from the server.
+      this.riftUI = initRiftUI({
+        network: this.network,
+        getAuthToken: () => this.authToken,
+        getPlayerName: () => (document.getElementById('player-name-input') || {}).value || 'Hero',
+        getChosenClass: () => this.selectedClass || 'juggernaut'
+      });
+      if (this.riftUI && this.riftUI.handlers && this.network) {
+        for (const [type, cb] of Object.entries(this.riftUI.handlers)) {
+          this.network.on(type, (msg) => cb(msg));
+        }
+      }
+      const riftGateBtn = document.getElementById('btn-rift-gate');
+      if (riftGateBtn && this.riftUI) {
+        riftGateBtn.addEventListener('click', () => this.riftUI.open());
+      }
+
+      // Phase 4 covens (workstream 2): fellowship lifecycle, ranks, shared
+      // progression, weekly rite war, and coven whispers. Server-authoritative;
+      // the client only renders state. Live whispers ride the ws subscriber map.
+      this.covenUI = initCovenUI({
+        network: this.network,
+        hud: this.ui && this.ui.hud,
+        getAuthToken: () => this.authToken
+      });
+      if (this.covenUI && this.covenUI.handlers && this.network) {
+        for (const [type, cb] of Object.entries(this.covenUI.handlers)) {
+          this.network.on(type, (msg) => cb(msg));
+        }
+      }
+      const covenBtn = document.getElementById('btn-coven');
+      if (covenBtn && this.covenUI) {
+        covenBtn.addEventListener('click', () => this.covenUI.open());
+      }
+      this.covenUI.refresh();
+
+      // Phase 3: server-authoritative inventory + equipment (workstream 2).
+      // The panel is display-only; equip/unequip/salvage/stash send an id
+      // to the server, which validates and broadcasts authoritative state.
+      // Step 5: stash + salvage callbacks added (same id-only contract).
+      try {
+        this.inventoryPanel = initInventoryPanel({
+          onEquip: (itemId) => { if (this.network) this.network.equipItem(itemId); },
+          onUnequip: (slot) => { if (this.network) this.network.unequipItem(slot); },
+          onSalvage: (itemId) => { if (this.network) this.network.salvageItem(itemId); },
+          onStashStore: (itemId) => { if (this.network) this.network.stashStore(itemId); },
+          onStashRetrieve: (itemId) => { if (this.network) this.network.stashRetrieve(itemId); }
+        });
+      } catch (err) {
+        console.warn('[Phase3] Inventory panel init failed:', err);
+        this.inventoryPanel = null;
+      }
+
+      // [Step 5] Tutorial steps (contextual, event-driven — see
+      // tutorialsystem.js) + achievements panel (progress + claimable
+      // shard/title rewards). QoL visual features re-applied now that
+      // entities + damageNumbers exist for sure.
+      this.tutorial.registerSteps(DEFAULT_TUTORIAL_STEPS);
+      try {
+        this.achievementsPanel = initAchievementsPanel({
+          achievements: this.achievements,
+          onClaim: () => { if (this.audio) this.audio.playSFX('powerup'); }
+        });
+      } catch (err) {
+        console.warn('[Step5] Achievements panel init failed:', err);
+        this.achievementsPanel = null;
+      }
+      if (this.qol) this.qol.applyAll();
+
+      // NOTE [Step 2]: the animation loop used to start here, but its first
+      // frames (shader compile, ~7s under SwiftShader headless) starved the
+      // asset downloads this screen waits on. The lobby is DOM-only until
+      // dungeon entry, so the loop now starts at reveal (see
+      // _maybeRevealLobby) instead.
+    } catch (err) {
+      console.error('[Boot] staged boot failed:', err);
+    }
+    this._threeDReady = true;
+    // If no asset load ever started, there is nothing to wait for.
+    if (!this._assetsSeen) this._assetsSettled = true;
+    if (this._assetsSettled) this._setBootProgress(95, 'Awaiting the server…');
+    // Settle timeout: never wait on a stalled/failed asset batch forever
+    // (a failed item never calls itemEnd, so onLoad may never fire).
+    setTimeout(() => {
+      if (!this._lobbyRevealed) {
+        this._assetsSettled = true;
+        this._maybeRevealLobby();
+      }
+    }, 8000);
+    this._maybeRevealLobby();
+  }
+
+  // [Step 2] Yield one frame so the loading bar repaints between boot stages.
+  _nextFrame() {
+    return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  }
+
+  // [Step 2] Monotonic loading-bar update: percent (0-100) in the bar text,
+  // stage/asset label in #loading-asset-name. Never moves backwards —
+  // asset-load fractions can dip when new loads start, and the bar must
+  // not jump back.
+  _setBootProgress(pct, label) {
+    const v = Math.max(0, Math.min(100, Math.round(pct)));
+    if (v < this._bootProgress) return;
+    this._bootProgress = v;
+    if (this.ui && this.ui.screens && this.ui.screens.loading) {
+      this.ui.screens.loading.setProgress(v);
+    }
+    const assetEl = document.getElementById('loading-asset-name');
+    if (assetEl && label) assetEl.textContent = label;
+  }
+
+  // [Step 2] Real asset progress: GLTFLoader / FBXLoader both report
+  // through THREE.DefaultLoadingManager. Map the in-flight asset fraction
+  // into the 30-90% band of the boot bar and show the file being fetched.
+  // The lobby reveal waits for this queue to settle (see _maybeRevealLobby)
+  // so the bar genuinely tracks the model loads instead of racing past
+  // them; two timeouts (8s settle, 15s fallback) guarantee the menu can
+  // never get stuck behind a stalled or failed asset.
+  _installAssetProgressHook() {
     try {
-      this.enemyVisuals = new EnemyVisuals(this.renderer.scene, {
-        getMobMesh: (id) => (this.entities && this.entities.mobMeshes ? this.entities.mobMeshes.get(id) : null)
-      });
-    } catch (err) {
-      console.warn('[Phase2] EnemyVisuals init failed:', err);
-      this.enemyVisuals = null;
-    }
+      const mgr = THREE.DefaultLoadingManager;
+      mgr.onStart = () => { this._assetsSeen = true; };
+      mgr.onProgress = (url, loaded, total) => {
+        if (this._lobbyRevealed) return; // loading screen is gone by then
+        if (total > 0) {
+          const name = String(url || '').split('/').pop().split('?')[0];
+          this._setBootProgress(30 + 60 * (loaded / total), name ? `Loading ${name}…` : 'Loading assets…');
+        }
+      };
+      mgr.onLoad = () => {
+        this._assetsSettled = true;
+        this._setBootProgress(95, 'Awaiting the server…');
+        this._maybeRevealLobby();
+      };
+      mgr.onError = (url) => {
+        console.warn('[Boot] asset failed to load:', url);
+        // A failed item never calls itemEnd, so onLoad may never fire for
+        // this batch — the settle/fallback timeouts still reveal the lobby.
+      };
+    } catch (e) { /* progress hook is best-effort; boot must never fail on it */ }
+  }
 
-    // Phase 3: fog-of-war minimap (workstream 4). Subscribes to
-    // objectives_update itself; reset on new procedural floors.
-    try {
-      this.minimap = new MinimapEnhanced(document.getElementById('dungeon-minimap'), {
-        network: this.network
-      });
-      document.getElementById('btn-minimap-toggle')?.addEventListener('click', () => {
-        if (this.minimap) this.minimap.toggle();
-      });
-    } catch (err) {
-      console.warn('[Phase3] Minimap init failed:', err);
-      this.minimap = null;
+  // [Step 2] Reveal the lobby only when the menu is actually interactive:
+  // staged 3D boot finished AND the boot asset queue settled AND the server
+  // link is up. If the server never answers, the fallback timer still
+  // reveals the menu (badge shows "Reconnecting") so a dead link can't trap
+  // the player on the loader.
+  _maybeRevealLobby() {
+    if (this._lobbyRevealed) return;
+    if (!this._threeDReady) return;
+    if (!this._assetsSettled) return;
+    if (!this._wsConnected && !this._revealFallbackFired) return;
+    this._lobbyRevealed = true;
+    if (this._revealFallbackTimer) {
+      clearTimeout(this._revealFallbackTimer);
+      this._revealFallbackTimer = null;
     }
-
-    // Phase 2: level-up choices, skill tree, death-respawn (workstream 5).
-    this.levelUpModal = initLevelUpModal({
-      onPick: (abilityId) => { if (this.network) this.network.send({ type: 'ability_pick', abilityId }); }
-    });
-    this.skillTreePanel = initSkillTreePanel({
-      onSpend: (abilityId) => { if (this.network) this.network.send({ type: 'skill_tree_spend', abilityId }); }
-    });
-    bindRespawnButton({
-      onRequest: () => { if (this.network) this.network.send({ type: 'respawn_request' }); }
-    });
-
-    // Phase 2: oath shrines + modal (workstream 6). The module's ws handlers
-    // subscribe as secondary listeners so the main callback map stays intact.
-    this.oathUI = initOathModal({
-      network: this.network,
-      hud: this.ui && this.ui.hud,
-      scene: this.renderer ? this.renderer.scene : null,
-      getLocalPlayerId: () => this.localPlayerId
-    });
-    if (this.oathUI && this.oathUI.handlers && this.network) {
-      for (const [type, cb] of Object.entries(this.oathUI.handlers)) {
-        this.network.on(type, (msg) => cb(msg));
-      }
+    if (this.ui && this.ui.screens) {
+      this._setBootProgress(100, 'Ready');
+      this.ui.screens.loading.hide();
+      document.getElementById('lobby-screen')?.classList.remove('hidden');
     }
-
-    // Phase 3 meta-progression (workstream 5): persistent account ranks +
-    // Covenant Vault unlockables. Server-authoritative; the client only
-    // renders state and sends itemIds for purchases.
-    this.metaUI = initMetaProgression({
-      network: this.network,
-      hud: this.ui && this.ui.hud,
-      getAuthToken: () => this.authToken,
-      getLocalPlayerId: () => this.localPlayerId,
-      onState: () => this.applyMetaClassLocks(),
-      onClaim: () => this.audio.playSFX('powerup')
-    });
-    if (this.metaUI && this.metaUI.handlers && this.network) {
-      for (const [type, cb] of Object.entries(this.metaUI.handlers)) {
-        this.network.on(type, (msg) => cb(msg));
-      }
+    // Audio stays silent until the menu is interactive: arm the lazy
+    // AudioContext gate now (first gesture after this starts the ambient).
+    if (this.audio && typeof this.audio.arm === 'function') this.audio.arm();
+    // Start the animation loop now that the menu is visible (see the note
+    // at the end of _boot3D). Skipped when the renderer failed to construct
+    // (no-WebGL device): the old code started the loop anyway and threw
+    // every frame on `this.combat is undefined`.
+    if (!this._loopStarted && this.renderer) {
+      this._loopStarted = true;
+      this.lastTime = performance.now();
+      requestAnimationFrame((t) => this.renderLoop(t));
     }
-    this.metaUI.refresh();
-
-    // Phase 4 seasons + battle pass (workstream 1): daily-delve banner,
-    // season pass panel, weekly leaderboards. Server-authoritative; every
-    // pass reward is a cosmetic — never pay-to-win.
-    this.seasonUI = initSeasonPass({
-      network: this.network,
-      hud: this.ui && this.ui.hud,
-      getAuthToken: () => this.authToken,
-      getPlayerName: () => (document.getElementById('player-name-input') || {}).value || 'Hero',
-      getChosenClass: () => this.selectedClass || 'juggernaut',
-      mergeCosmeticDefs: (defs) => {
-        const ent = this.app && this.app.entities;
-        if (!ent) return;
-        if (!(ent.cosmeticDefs instanceof Map)) ent.cosmeticDefs = new Map();
-        for (const d of defs) ent.cosmeticDefs.set(d.id, d);
-      },
-      onClaim: () => { if (this.audio && this.audio.playSFX) this.audio.playSFX('powerup'); }
-    });
-    this.seasonUI.refresh();
-
-    // Phase 4 Endless Rift (workstream 4): rift gate portal + in-rift HUD.
-    // Server-authoritative: the client renders state and sends { tier,
-    // payment } only — affixes, scaling, and unlocks come from the server.
-    this.riftUI = initRiftUI({
-      network: this.network,
-      getAuthToken: () => this.authToken,
-      getPlayerName: () => (document.getElementById('player-name-input') || {}).value || 'Hero',
-      getChosenClass: () => this.selectedClass || 'juggernaut'
-    });
-    if (this.riftUI && this.riftUI.handlers && this.network) {
-      for (const [type, cb] of Object.entries(this.riftUI.handlers)) {
-        this.network.on(type, (msg) => cb(msg));
-      }
-    }
-    const riftGateBtn = document.getElementById('btn-rift-gate');
-    if (riftGateBtn && this.riftUI) {
-      riftGateBtn.addEventListener('click', () => this.riftUI.open());
-    }
-
-    // Phase 4 covens (workstream 2): fellowship lifecycle, ranks, shared
-    // progression, weekly rite war, and coven whispers. Server-authoritative;
-    // the client only renders state. Live whispers ride the ws subscriber map.
-    this.covenUI = initCovenUI({
-      network: this.network,
-      hud: this.ui && this.ui.hud,
-      getAuthToken: () => this.authToken
-    });
-    if (this.covenUI && this.covenUI.handlers && this.network) {
-      for (const [type, cb] of Object.entries(this.covenUI.handlers)) {
-        this.network.on(type, (msg) => cb(msg));
-      }
-    }
-    const covenBtn = document.getElementById('btn-coven');
-    if (covenBtn && this.covenUI) {
-      covenBtn.addEventListener('click', () => this.covenUI.open());
-    }
-    this.covenUI.refresh();
-
-    // Phase 3: server-authoritative inventory + equipment (workstream 2).
-    // The panel is display-only; equip/unequip send id/slot to the server,
-    // which validates and broadcasts the authoritative inventory_update.
-    try {
-      this.inventoryPanel = initInventoryPanel({
-        onEquip: (itemId) => { if (this.network) this.network.equipItem(itemId); },
-        onUnequip: (slot) => { if (this.network) this.network.unequipItem(slot); }
-      });
-    } catch (err) {
-      console.warn('[Phase3] Inventory panel init failed:', err);
-      this.inventoryPanel = null;
-    }
-
-    // Start Animation Loop
-    this.lastTime = performance.now();
-    requestAnimationFrame((t) => this.renderLoop(t));
   }
 
   // Load saved game progress & Persistent Covenant Account Profile
@@ -488,9 +697,14 @@ class GameApp {
       this.iap.init('web').catch(() => {});
     }
 
+    // [Step 5] Achievements persist in their own key (rpg_achievements),
+    // independent of the player save — load them unconditionally. (The
+    // original code only loaded them inside `if (save)`, so a player with
+    // achievements but no rpg_covenant_save lost all of them on every
+    // reload — headless-verified 2026-11-27.)
+    this.achievements.loadProgress();
     const save = this.saveSystem.load();
     if (save) {
-      this.achievements.loadProgress();
       if (save.player) {
         this.selectedClass = save.player.classKey || 'juggernaut';
         document.getElementById('player-name-input').value = save.player.name || 'Hero';
@@ -571,6 +785,28 @@ class GameApp {
     });
   }
 
+  // [Step 5] Grant an achievement reward for real: soul shards into the
+  // persistent covenant profile (the Emporium currency — saveProfile()
+  // persists it locally and syncs it to the account) and/or a title into
+  // the same profile (shown on the player and in the lobby). This runs
+  // inside AchievementSystem.claim(), exactly once per achievement; the
+  // claim is only marked claimed after this handler returns without error.
+  grantAchievementReward(reward, def) {
+    if (!reward) return;
+    if (!this.profile) {
+      this.profile = { shards: 300, unlockedAuras: [], cosmeticAura: null, title: 'Soul-Sworn', mightRank: 0, vitalityRank: 0, hasteRank: 0 };
+    }
+    if (reward.type === 'shards' && reward.amount) {
+      this.profile.shards = (this.profile.shards || 0) + reward.amount;
+    }
+    if (reward.title) this.profile.title = reward.title;
+    this.saveProfile();
+    if (this.ui && this.ui.hud) {
+      this.ui.hud.toast(`🏆 ${def.name}: ${def.rewardText}`, 'gold');
+    }
+    if (this.narrator) this.narrator.say(`Achievement unlocked: ${def.name}! ${def.rewardText}`, 'info');
+  }
+
   // Save game progress
   saveGameProgress() {
     this.saveProfile();
@@ -586,6 +822,8 @@ class GameApp {
       completedZones: [],
       bossDefeated: false,
       achievements: Array.from(this.achievements.unlocked),
+      // [Step 5] Tutorial completion travels with the save file.
+      tutorialCompleted: this.tutorial ? this.tutorial.isDone() : false,
       secretObjectives: []
     });
     this.achievements.saveProgress();
@@ -931,6 +1169,18 @@ class GameApp {
       e.stopPropagation();
       this.audio.playSFX('forge');
       forgePanel?.classList.toggle('hidden');
+      // [Step 5] Tutorial: opening the forge completes the forge step.
+      if (forgePanel && !forgePanel.classList.contains('hidden')) this.tutorial.emit('forge_opened');
+    });
+    // [Step 5] Achievements panel (HUD 🏆 DEEDS button).
+    document.getElementById('btn-achievements')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.audio.playSFX('ui_select');
+      if (this.achievementsPanel) this.achievementsPanel.toggle();
+    });
+    // [Step 5] Tutorial: tapping the quest banner counts as viewing the quest log.
+    document.getElementById('hud-quest-banner')?.addEventListener('click', () => {
+      this.tutorial.emit('quest_viewed');
     });
     document.getElementById('btn-close-forge')?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -947,20 +1197,27 @@ class GameApp {
       this.audio.playSFX('ui_click');
       document.getElementById('secret-card-panel')?.classList.add('hidden');
     });
-    document.getElementById('btn-forge-weapon')?.addEventListener('click', (e) => {
+    // Step 5 (loot depth): the crafting Forge — every button sends a
+    // craftAction; the server validates costs and grants the real output.
+    document.getElementById('btn-craft-temper')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.audio.playSFX('forge');
-      this.network.sendInput({ forgeUpgrade: 'weapon' });
+      this.network.craftAction('temper_weapon');
     });
-    document.getElementById('btn-forge-armor')?.addEventListener('click', (e) => {
+    document.getElementById('btn-craft-elixir')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.audio.playSFX('forge');
-      this.network.sendInput({ forgeUpgrade: 'armor' });
+      this.network.craftAction('brew_elixir');
     });
-    document.getElementById('btn-forge-elixir')?.addEventListener('click', (e) => {
+    document.getElementById('btn-craft-reroll')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.audio.playSFX('forge');
+      this.network.craftAction('reroll_affix');
+    });
+    document.getElementById('btn-use-elixir')?.addEventListener('click', (e) => {
       e.stopPropagation();
       this.audio.playSFX('heal');
-      this.network.sendInput({ forgeUpgrade: 'elixir' });
+      this.network.craftAction('use_elixir');
     });
 
     // 6. Universal HUD Minimize / Collapse / Close Controls & Clean-View Toggle [H]
@@ -1054,12 +1311,19 @@ class GameApp {
       } else if (e.key === 'm' || e.key === 'M') {
         toggleAudio();
       } else if ((e.key === 'i' || e.key === 'I') && this.gameState === 'dungeon') {
-        if (this.inventoryPanel) this.inventoryPanel.toggle();
+        if (this.inventoryPanel) {
+          this.inventoryPanel.toggle();
+          // Step 5 (loot depth): refresh the account stash when the panel opens.
+          if (this.inventoryPanel.isOpen && this.network) this.network.stashSync();
+          // [Step 5] Tutorial: opening the inventory completes the forge step.
+          if (this.inventoryPanel.isOpen) this.tutorial.emit('inventory_opened');
+        }
       } else if ((e.key === 'g' || e.key === 'G') && this.gameState === 'dungeon') {
         // Phase 3: toggle the fog-of-war minimap (workstream 4).
         if (this.minimap) this.minimap.toggle();
       } else if (e.key === 'Escape') {
         if (this.inventoryPanel && this.inventoryPanel.isOpen) this.inventoryPanel.hide();
+        if (this.achievementsPanel && this.achievementsPanel.isOpen) this.achievementsPanel.close();
         document.getElementById('emporium-modal')?.classList.add('hidden');
         document.getElementById('forge-panel')?.classList.add('hidden');
         document.getElementById('secret-card-panel')?.classList.add('hidden');
@@ -1186,14 +1450,29 @@ class GameApp {
     // Mob died (removed from the authoritative snapshot).
     if (this.entities) {
       this.entities.onMobRemoved = (id, x, z) => {
+        // [Step 5] Achievement kill counts (first blood + 100 slain).
+        this.achievements.addCount('first_blood');
+        this.achievements.addCount('slayer_100');
         if (this.gameState !== 'dungeon' || !this.feelFX) return;
         this.feelFX.deathBurst(x, 1.0, z, 0x66ff88);
+        // Step 4: blood decal where the mob fell (guarded — decals are
+        // exposed as window.__dotcDecals by Atmosphere).
+        if (window.__dotcDecals) window.__dotcDecals.spawnBlood(x, z);
         if (this.renderer) this.renderer.addTrauma(0.22);
       };
       // Boss kill: the big one — grand burst, full trauma, hit-stop, vignette.
       this.entities.onBossDied = (x, z) => {
+        // [Step 5] Boss-slayer achievement + tutorial finale. Survivor is
+        // also decided here: boss death IS the victory moment the client can
+        // observe (Room.generatePostGameSummary / run_completed has no caller
+        // on the server, so no victory broadcast ever arrives).
+        this.achievements.unlock('boss_slayer');
+        if ((this._runDeaths || 0) === 0) this.achievements.addCount('survivor');
+        this.tutorial.emit('boss_defeated');
         if (!this.feelFX) return;
         this.feelFX.grandBurst(x, 2.0, z, 0xffd700);
+        // Step 4: blood + scorch decals mark the boss kill site.
+        if (window.__dotcDecals) { window.__dotcDecals.spawnBlood(x, z, 2.2); window.__dotcDecals.spawnScorch(x, z, 2.0); }
         if (this.renderer) {
           this.renderer.addTrauma(1.0);
           this.renderer.triggerHitStop(130);
@@ -1250,17 +1529,16 @@ class GameApp {
         const text = document.getElementById('status-text');
         if (badge) badge.classList.add('connected');
         if (text) text.innerText = 'Connected to Server';
-        // UI overhaul track: loading done -> reveal the lobby
-        if (this.ui && this.ui.screens) {
-          this.ui.screens.loading.setProgress(100, 'Ready');
-          this.ui.screens.loading.hide();
-          document.getElementById('lobby-screen')?.classList.remove('hidden');
-        }
+        // [Step 2] Server link up — reveal the lobby once the staged 3D
+        // boot is also done (see _maybeRevealLobby).
+        this._wsConnected = true;
+        this._maybeRevealLobby();
         // Phase 4 (workstream 2): (re)subscribe to the coven live channel —
         // whispers and rite updates arrive over ws once the account links.
         if (this.covenUI && this.covenUI.onConnect) this.covenUI.onConnect();
       },
       on_disconnect: () => {
+        this._wsConnected = false;
         const badge = document.getElementById('connection-status-badge');
         const text = document.getElementById('status-text');
         if (badge) badge.classList.remove('connected');
@@ -1314,23 +1592,26 @@ class GameApp {
         }
       },
       player_attack_fx: (msg) => {
-        this.entities.triggerAttackAnimation(msg.playerId);
+        // Step 4: heavy swings (msg.heavy, when the server marks one) play
+        // the slow attack + wide gold slash; basic attacks stay light.
+        this.entities.triggerAttackAnimation(msg.playerId, { heavy: msg.heavy === true });
         if (msg.playerId !== this.localPlayerId) {
           const p = this.latestSnapshot?.players?.find(pl => pl.id === msg.playerId);
           if (p) {
-            this.combat.spawnAttackSlash(p.x, p.z, p.rotation, 0xffaa44);
-            this.audio.playSFX('attack', { classKey: p.classKey || 'juggernaut' });
+            if (msg.heavy === true) this.combat.spawnHeavySlash(p.x, p.z, p.rotation, 0xffd700);
+            else this.combat.spawnAttackSlash(p.x, p.z, p.rotation, 0xffaa44);
+            this.audio.playSFXAt('attack', p.x, p.z, { classKey: p.classKey || 'juggernaut' });
           }
         }
       },
       dash_fx: (msg) => {
         this.combat.spawnDashFX(msg.startX, msg.startZ, msg.endX, msg.endZ);
-        this.audio.playSFX('dash');
+        this.audio.playSFXAt('dash', msg.endX, msg.endZ);
       },
       level_up: (msg) => {
         this.combat.spawnLevelUpFX(msg.x, msg.z, msg.level, msg.playerName || msg.name);
         if (this.feelFX) this.feelFX.grandBurst(msg.x, 1.0, msg.z, 0xffd700);
-        this.audio.playSFX('levelup');
+        this.audio.playSFXAt('levelup', msg.x, msg.z);
         if (msg.playerId === this.localPlayerId) {
           this.narrator.say(`HERO LEVEL ${msg.level}! Attack Power & Max HP Increased!`, 'info');
         }
@@ -1341,7 +1622,10 @@ class GameApp {
           this.saveProfile();
         }
         if (msg.amount >= 20) {
-          this.combat.spawnFloatingText(msg.x || 0, msg.z || 0, `💎 +${msg.amount} SOUL SHARDS!`, 'combo');
+          // [Step 2] Was spawnFloatingText(x, z, text, style) — swapped vs
+          // the (text, x, z, style) signature, so the banner rendered the
+          // x-coordinate as text. Matches combat.js spawnLevelUpFX now.
+          this.combat.spawnFloatingText(`💎 +${msg.amount} SOUL SHARDS!`, msg.x || 0, msg.z || 0, 'combo');
           this.audio.playSFX('gold');
         }
       },
@@ -1354,6 +1638,8 @@ class GameApp {
         } else if (msg.fxType === 'corpse_explosion') {
           this.combat.spawnCorpseExplosion(msg.x, msg.z, msg.radius, msg.usedCorpse);
           if (this.feelFX) this.feelFX.createCorpseExplosion(msg.x, 0.8, msg.z);
+          // Step 4: gore burst on the corpse detonation.
+          if (this.feelFX) this.feelFX.createBloodSplash(msg.x, 0.8, msg.z);
           this.audio.playSFX('explosion');
           if (this.renderer) {
             this.renderer.addTrauma(0.55);
@@ -1362,11 +1648,15 @@ class GameApp {
         } else if (msg.fxType === 'frost_nova') {
           this.combat.spawnFloatingText('❄️ FROST NOVA!', msg.x, msg.z, 'crit');
           if (this.feelFX) this.feelFX.createFrostNova(msg.x, 0.8, msg.z);
+          // Step 4: arcane sparkle ring on the frost nova.
+          if (this.feelFX) this.feelFX.createMagicSpell(msg.x, 0.8, msg.z, 0x88ddff);
           this.audio.playSFX('frost');
           if (this.renderer) this.renderer.addTrauma(0.35);
         } else if (msg.fxType === 'seismic_vortex') {
           this.combat.spawnFloatingText('🌀 SEISMIC VORTEX!', msg.x, msg.z, 'crit');
           if (this.feelFX) this.feelFX.createSeismicVortex(msg.x, 0.4, msg.z);
+          // Step 4: fire eruption on the vortex impact.
+          if (this.feelFX) this.feelFX.createFireExplosion(msg.x, 0.4, msg.z);
           this.audio.playSFX('explosion');
           if (this.renderer) {
             this.renderer.addTrauma(0.6);
@@ -1377,33 +1667,47 @@ class GameApp {
       beam_fx: (msg) => {
         if (msg.beamType === 'soul_drain') {
           this.combat.spawnSoulDrainBeam(msg.sourceX, msg.sourceZ, msg.targetX, msg.targetZ, msg.color);
+          // Step 4: soul-magic burst where the drain lands.
+          if (this.feelFX) this.feelFX.createMagicSpell(msg.targetX, 1.0, msg.targetZ, 0x22ff88);
           this.audio.playSFX('heal');
         } else {
           this.combat.spawnBeam(msg.sourceX, msg.sourceZ, msg.targetX, msg.targetZ, msg.color);
+          // Step 4: spell burst where the beam lands.
+          if (this.feelFX) this.feelFX.createMagicSpell(msg.targetX, 1.0, msg.targetZ, msg.color || 0xffea00);
           this.audio.playSFX('spell');
         }
       },
       floating_text: (msg) => {
         this.combat.spawnFloatingText(msg.text, msg.x, msg.z, msg.style);
         const t = String(msg.text || '').toUpperCase();
+        // [Step 5] Forge success is server-confirmed here (gold check is
+        // server-side): WEAPON/ARMOR FORGED or COVENANT SURGE (elixir).
+        if (t.includes('FORGED') || t.includes('COVENANT SURGE')) {
+          this.achievements.addCount('forge_master');
+        }
+        // Step 4: positional SFX — every branch has msg.x/msg.z in scope.
         if (t.includes('JUMP SLAM')) {
-          this.audio.playSFX('jump_slam');
+          this.audio.playSFXAt('jump_slam', msg.x, msg.z);
         } else if (t.includes('CHEST') || t.includes('MYTHIC') || t.includes('LEGENDARY') || t.includes('RELIC')) {
-          this.audio.playSFX('chest');
+          this.audio.playSFXAt('chest', msg.x, msg.z);
         } else if (t.includes('GOLD') || (t.includes('G') && msg.style === 'combo')) {
-          this.audio.playSFX('gold');
+          this.audio.playSFXAt('gold', msg.x, msg.z);
         } else if (t.includes('FROZEN') || t.includes('SHATTER')) {
-          this.audio.playSFX('frost');
+          this.audio.playSFXAt('frost', msg.x, msg.z);
         } else if (t.includes('INFERNAL') || t.includes('FIRE') || t.includes('METEOR')) {
-          this.audio.playSFX('fireball');
+          this.audio.playSFXAt('fireball', msg.x, msg.z);
         } else if (t.includes('HEAL') || t.includes('ELIXIR') || t.includes('SANCTUARY')) {
-          this.audio.playSFX('heal');
+          this.audio.playSFXAt('heal', msg.x, msg.z);
         } else if (t.includes('FORGE') || t.includes('ARMOR') || t.includes('WEAPON')) {
-          this.audio.playSFX('forge');
+          this.audio.playSFXAt('forge', msg.x, msg.z);
         }
       },
       combo_alert: (msg) => {
         this.combat.spawnFloatingText(`COMBO: ${msg.comboName}!`, msg.x, msg.z, 'combo');
+        // [Step 5] A shattered Wing Soul-Seal = a Wing Warden slain.
+        if (String(msg.comboName || '').includes('SOUL-SEAL SHATTERED')) {
+          this.achievements.addCount('warden_breaker');
+        }
         this.renderer.triggerScreenShake(0.35);
         this.audio.playSFX('frost');
       },
@@ -1450,6 +1754,11 @@ class GameApp {
       // gear messages are filtered by playerId on this side.
       inventory_update: (msg) => {
         if (msg.playerId !== this.localPlayerId) return;
+        // [Step 5] Set-bonus achievement: the server broadcasts the live
+        // setBonuses list (ItemSets, 3-piece sets) on every inventory push.
+        if (Array.isArray(msg.setBonuses) && msg.setBonuses.length > 0) {
+          this.achievements.addCount('set_bonus');
+        }
         if (this.inventoryPanel) this.inventoryPanel.update(msg);
       },
       gear_pickup: (msg) => {
@@ -1464,6 +1773,14 @@ class GameApp {
       gear_equipped: (msg) => {
         const it = msg.item;
         if (!it) return;
+        // [Step 5] Gear achievements (local player only): first equip, and
+        // legendary/mythic equip (the real gear milestone — no set-bonus
+        // system exists in the game).
+        if (msg.playerId === this.localPlayerId) {
+          this.achievements.addCount('gear_collector');
+          const r = String(it.rarity || '').toLowerCase();
+          if (r === 'legendary' || r === 'mythic') this.achievements.addCount('legendary_gear');
+        }
         if (it.rarity === 'mythic' || it.rarity === 'legendary') {
           this.audio.playSFX('chest');
         } else {
@@ -1488,6 +1805,19 @@ class GameApp {
         this.narrator.say(`⚠️ ${msg.message}`, 'warn');
         if (this.inventoryPanel) this.inventoryPanel.announce(`Error: ${msg.message}`);
       },
+      // Step 5 (loot depth): authoritative stash state + crafting results.
+      stash_update: (msg) => {
+        if (msg.playerId !== this.localPlayerId) return;
+        if (this.inventoryPanel) this.inventoryPanel.updateStash(msg);
+      },
+      craft_update: (msg) => {
+        if (msg.playerId !== this.localPlayerId) return;
+        this._updateForgeReadout(msg);
+        if (msg.message) {
+          this.narrator.say(msg.message, 'info');
+          if (this.inventoryPanel) this.inventoryPanel.announce(msg.message);
+        }
+      },
       procedural_floor_generated: (msg) => {
         const cfg = msg.config;
         if (cfg) {
@@ -1501,11 +1831,32 @@ class GameApp {
           this.audio.playSFX('war_horn');
         }
       },
+      // [Step 5] Achievement feeds from real server broadcasts that the
+      // client previously ignored: loot pickups, objective completions,
+      // and rift clears.
+      loot_collected: (msg) => {
+        if (msg.playerId !== this.localPlayerId) return;
+        this.achievements.addCount('treasure_hunter');
+        this.tutorial.emit('loot_picked');
+        // Potions heal on walk-over pickup (Room.js) — that IS using one.
+        if (msg.lootType === 'potion_health') this.tutorial.emit('potion_used');
+      },
+      objective_complete: (msg) => {
+        this.achievements.addCount('objective_hero');
+      },
+      rift_cleared: (msg) => {
+        this.achievements.addCount('rift_walker');
+        if (this.ui && this.ui.hud && msg.text) this.ui.hud.toast(msg.text, 'violet');
+      },
       run_completed: (msg) => {
         this.showVictoryPodium(msg.summary);
         this.audio.setMusicMode('dungeon');
         this.audio.playSFX('levelup');
         this.achievements.unlock('boss_slayer');
+        // [Step 5] Survivor: also granted here if run_completed ever fires
+        // (today it cannot — generatePostGameSummary has no server caller;
+        // the live path is onBossDied). Kept as belt-and-braces.
+        if ((this._runDeaths || 0) === 0) this.achievements.addCount('survivor');
       },
       party_wipe: (msg) => {
         this.audio.playSFX('hurt');
@@ -1543,6 +1894,8 @@ class GameApp {
       },
       // Phase 2: server-authoritative death/respawn countdown on the death screen.
       player_died: (msg) => {
+        // [Step 5] Deaths this run (feeds the Survivor achievement).
+        if (msg.playerId === this.localPlayerId) this._runDeaths = (this._runDeaths || 0) + 1;
         if (msg.playerId === this.localPlayerId) renderRespawnCountdown(msg.respawnIn || 0);
         this.narrator.say(`${msg.playerName || 'A hero'} has fallen!`, 'danger');
         this.audio.playSFX('hurt');
@@ -1590,6 +1943,25 @@ class GameApp {
     };
     const sfxType = skillSFXMap[cls]?.[action] || 'spell';
     this.audio.playSFX(sfxType, { classKey: cls });
+  }
+
+  // Step 5 (crafting): Forge panel readout — gold / Covenant Shards /
+  // Elixirs. Accepts either a tick-snapshot player (p.gold, p.craftShards,
+  // p.elixirs) or a craft_update message (msg.gold, msg.craftShards,
+  // msg.elixirs). Missing fields leave the current text untouched.
+  _updateForgeReadout(src) {
+    if (!src) return;
+    const gold = src.gold ?? src.goldCollected;
+    const shards = src.craftShards;
+    const elixirs = src.elixirs;
+    const goldEl = document.getElementById('forge-gold-readout');
+    if (goldEl && gold !== undefined) goldEl.innerText = `💰 ${gold}g`;
+    const shardsEl = document.getElementById('forge-shards-readout');
+    if (shardsEl && shards !== undefined) shardsEl.innerText = `🔷 ${shards} Covenant Shards`;
+    const elixirsEl = document.getElementById('forge-elixirs-readout');
+    if (elixirsEl && elixirs !== undefined) elixirsEl.innerText = `🧪 ${elixirs} Elixir${elixirs === 1 ? '' : 's'}`;
+    const useCount = document.getElementById('forge-use-elixir-count');
+    if (useCount && elixirs !== undefined) useCount.innerText = `${elixirs} carried`;
   }
 
   updateProceduralHUD(cfg) {
@@ -1649,6 +2021,11 @@ class GameApp {
     this.gameState = 'dungeon';
     document.getElementById('room-lobby-screen').classList.add('hidden');
     document.getElementById('game-hud').classList.remove('hidden');
+    // [Step 5] Per-run counters reset; the tutorial's first step fires on
+    // dungeon entry (only if the tutorial was never completed).
+    this._runDeaths = 0;
+    this._maxGoldSeen = 0;
+    this.tutorial.emit('dungeon_entered');
     this.controls.setSkillInfo(CLASSES[this.selectedClass].abilities);
     this.audio.playSFX('powerup');
     // Phase 4 (workstream 3): start the rolling 30s clip buffer now that
@@ -1667,6 +2044,10 @@ class GameApp {
       this.updateProceduralHUD(snap.proceduralConfig);
       if (this.dungeon && typeof this.dungeon.applyProceduralFloorConfig === 'function') {
         this.dungeon.applyProceduralFloorConfig(snap.proceduralConfig);
+      }
+      // [Step 5] Floor milestone from the authoritative floor number.
+      if (typeof snap.proceduralConfig.floorNumber === 'number') {
+        this.achievements.setCount('floor_delver', snap.proceduralConfig.floorNumber);
       }
       // Phase 3 audio: match the ambient bed to the floor's biome.
       const floorBiome = snap.proceduralConfig.biome;
@@ -1711,6 +2092,13 @@ class GameApp {
     if (this.ui && this.ui.hud) {
       const lp = snap.players.find(p => p.id === this.localPlayerId);
       if (lp) {
+        // [Step 5] Gold + level achievements from the authoritative snapshot
+        // (gold is max-seen this run; level is the live level).
+        if (typeof lp.gold === 'number') {
+          this._maxGoldSeen = Math.max(this._maxGoldSeen || 0, lp.gold);
+          this.achievements.setCount('gold_hoarder', this._maxGoldSeen);
+        }
+        if (typeof lp.level === 'number') this.achievements.setCount('level_hero', lp.level);
         this.ui.hud.updateVitals({ hp: lp.hp, maxHp: lp.maxHp, mana: lp.mana, maxMana: lp.maxMana });
         // Phase 3 game feel: damage vignette pulse + light trauma on real HP loss.
         if (typeof lp.hp === 'number') {
@@ -1813,10 +2201,9 @@ class GameApp {
         if (shardsEl && this.profile) shardsEl.innerText = `💎 ${this.profile.shards || 0}`;
 
         const eq = p.equipment || {};
-        const wCost = document.getElementById('forge-weapon-cost');
-        if (wCost) wCost.innerText = `80g (Rank ${eq.weaponLevel || 0})`;
-        const aCost = document.getElementById('forge-armor-cost');
-        if (aCost) aCost.innerText = `80g (Rank ${eq.armorLevel || 0})`;
+        // Step 5 (crafting): Forge readout rides the tick snapshot
+        // (gold / Covenant Shards / Elixirs).
+        this._updateForgeReadout(p);
 
         const relicsEl = document.getElementById('hud-relics-summary');
         if (relicsEl) {

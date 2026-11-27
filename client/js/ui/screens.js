@@ -4,6 +4,67 @@
 
 const $ = (id) => document.getElementById(id);
 
+// Step 4 game feel: every menu button gets an immediate press response.
+// Sound goes through the existing audio manager (playSFX('ui_click') — the
+// stone-rune click the game already uses); the press visual is a global
+// :active brightness lift (style.css already scales .btn on :active).
+// playSFX() is a no-op before the audio arm gate, so calling it from any
+// handler is safe even before the first user gesture.
+function playUiClick() {
+  try {
+    const aud = window.gameApp && window.gameApp.audio;
+    if (aud && typeof aud.playSFX === 'function') aud.playSFX('ui_click');
+  } catch (e) { /* press feedback must never break the button */ }
+}
+
+// One global <style> + one delegated click-sound listener, installed once
+// (DOM-guarded so a duplicate module instance can't double-install).
+// Transitions: 150–250 ms fade/slide on screen + panel reveal. They are
+// pure CSS animations on :not(.hidden), so they re-run every time a screen
+// is unhidden and never block input or trap the player — hiding is instant.
+// Reduced motion: OS-level media query disables the motion; the :active
+// brightness lift stays (it is a state change, not motion).
+function installPressFeedback() {
+  if (typeof document === 'undefined') return;
+  if (!document.getElementById('cov-press-feedback-styles')) {
+    const st = document.createElement('style');
+    st.id = 'cov-press-feedback-styles';
+    st.textContent = `
+    @keyframes cov-screen-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes cov-panel-in { from { opacity: 0; transform: translateY(6px) scale(.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
+    @media (prefers-reduced-motion: no-preference) {
+      .ui-screen:not(.hidden), #game-hud:not(.hidden) { animation: cov-screen-in 220ms ease-out; }
+      .lobby-panel:not(.hidden) { animation: cov-panel-in 180ms ease-out; }
+      .modal-overlay:not(.hidden), .settings-panel:not(.hidden), #forge-panel:not(.hidden),
+      #secret-card-panel:not(.hidden), .cov-inv-overlay:not(.hidden), #lb-overlay:not(.hidden) { animation: cov-panel-in 180ms ease-out; }
+    }
+    button:active, [role="button"]:active { filter: brightness(1.35); }
+    `;
+    document.head.appendChild(st);
+  }
+  // Delegated click sound for menu panels this file does NOT own and whose
+  // buttons play no sound of their own (inventory.js, settingspanel.js,
+  // cosmeticShopUI.js, lobbyBrowser.js wire their buttons silently).
+  // Capture phase: main.js handlers call stopPropagation() on several of
+  // these buttons, which would swallow a bubble-phase listener.
+  // Excluded: buttons main.js already sounds (.btn-cosmetic-buy /
+  // .btn-blessing-buy play 'ui_select'; #lb-quickplay re-fires the
+  // quickplay button, which plays the war horn) — no double sounds.
+  if (!window.__covMenuClickSoundsInstalled) {
+    window.__covMenuClickSoundsInstalled = true;
+    const SCOPES = ['#settings-panel', '#emporium-modal', '.cov-inv-overlay', '#lb-overlay'];
+    const EXCLUDE = '.btn-cosmetic-buy, .btn-blessing-buy, #lb-quickplay';
+    document.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest
+        ? e.target.closest('button, [role="button"]') : null;
+      if (!btn || btn.disabled) return;
+      if (btn.closest(EXCLUDE)) return;
+      if (!SCOPES.some((sel) => btn.closest(sel))) return;
+      playUiClick();
+    }, true);
+  }
+}
+
 // Real gameplay guidance + dungeon lore drawn from the game's quest,
 // classes, and combo systems (Tar Bombs, Wing Wardens, Soul-Forge, relics).
 const LORE_TIPS = [
@@ -74,16 +135,18 @@ export function initPauseScreen({ onOpenSettings, onQuitToLobby } = {}) {
     toggle() { api.isOpen ? api.hide() : api.show(); },
   };
 
-  $('btn-resume')?.addEventListener('click', () => api.hide());
+  $('btn-resume')?.addEventListener('click', () => { playUiClick(); api.hide(); });
   $('btn-pause-settings')?.addEventListener('click', () => {
+    playUiClick();
     api.hide();
     if (typeof onOpenSettings === 'function') onOpenSettings();
   });
   $('btn-pause-quit')?.addEventListener('click', () => {
+    playUiClick();
     api.hide();
     if (typeof onQuitToLobby === 'function') onQuitToLobby();
   });
-  $('btn-pause-open')?.addEventListener('click', () => api.show());
+  $('btn-pause-open')?.addEventListener('click', () => { playUiClick(); api.show(); });
 
   // Escape toggles pause only when no modal/drawer is already open
   // (main.js owns Escape-to-close for popups; this runs alongside it).
@@ -131,10 +194,12 @@ export function initDeathScreen({ onRespawn, onQuitToLobby } = {}) {
   };
 
   $('btn-respawn')?.addEventListener('click', () => {
+    playUiClick();
     api.hide();
     if (typeof onRespawn === 'function') onRespawn();
   });
   $('btn-death-lobby')?.addEventListener('click', () => {
+    playUiClick();
     api.hide();
     if (typeof onQuitToLobby === 'function') onQuitToLobby();
   });
@@ -143,6 +208,7 @@ export function initDeathScreen({ onRespawn, onQuitToLobby } = {}) {
 }
 
 export function initScreens(opts = {}) {
+  installPressFeedback();
   return {
     loading: initLoadingScreen(),
     pause: initPauseScreen(opts),

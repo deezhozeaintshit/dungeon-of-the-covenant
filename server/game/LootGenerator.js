@@ -1,6 +1,9 @@
 // LootGenerator.js - Dynamic Procedural RPG Item & Affix Engine
 // Generates Diablo/PoE-style randomized weapons, armor, and relics with prefix/suffix affixes
 
+// Step 5 (loot depth): set-piece rolls live in systems/ItemSets.js.
+const ItemSets = require('./systems/ItemSets');
+
 const RARITIES = [
   { id: 'common', name: 'Common', color: '#c0c6d4', weight: 42, mult: 1.0 },
   { id: 'uncommon', name: 'Uncommon', color: '#2ecc71', weight: 28, mult: 1.35 },
@@ -160,9 +163,22 @@ class LootGenerator {
 
     const gearScore = this.gearScoreFor(stats);
 
-    const fullName = rarity.id === 'common'
-      ? base.name
-      : `${prefix.name} ${base.name} ${suffix.name}`;
+    // Step 5 (loot depth): rare+ drops have a 10% chance to be an item-set
+    // piece. The piece name comes from the set definition; stats roll
+    // normally, so a set piece is a real item first and a set piece second.
+    let setId = null;
+    let setName = null;
+    if (['rare', 'epic', 'legendary', 'mythic'].includes(rarity.id) && Math.random() < 0.10) {
+      const setIds = Object.keys(ItemSets.ITEM_SETS);
+      setId = setIds[Math.floor(Math.random() * setIds.length)];
+      setName = ItemSets.ITEM_SETS[setId].name;
+    }
+
+    const fullName = setId
+      ? ItemSets.pieceNameFor(setId, base.slot)
+      : (rarity.id === 'common'
+        ? base.name
+        : `${prefix.name} ${base.name} ${suffix.name}`);
 
     const summaryParts = [];
     if (stats.damageBuff > 0) summaryParts.push(`+${Math.round(stats.damageBuff * 100)}% DMG`);
@@ -184,9 +200,18 @@ class LootGenerator {
       biome: resolvedBiome,
       gearScore,
       stats,
-      summary: summaryParts.join(' · ')
+      summary: summaryParts.join(' · '),
+      // Step 5 (loot depth): set membership, when this drop rolled a piece.
+      setId: setId || undefined,
+      setName: setName || undefined
     };
   }
 }
+
+// Step 5 (crafting): the Forge re-roll recipe draws from the same pools a
+// fresh drop uses, so a re-rolled affix is never an invented value.
+LootGenerator.PREFIXES = PREFIXES;
+LootGenerator.SUFFIXES = SUFFIXES;
+LootGenerator.RARITIES = RARITIES;
 
 module.exports = LootGenerator;

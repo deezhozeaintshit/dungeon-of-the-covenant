@@ -7,6 +7,9 @@ import { PropPlacer } from './propPlacer.js';
 import { Atmosphere } from './atmosphere.js';
 // [perf-workstream] static architecture batching (Phase 4)
 import { batchStaticMeshes, isBatchingEnabled } from './perf/staticBatcher.js';
+// [perf-workstream Step 2] InstancedMesh batching for the repeated GLB
+// props (obelisk / portal / altar / brazier / chest) — see spawnGLBProp.
+import { PropInstancer } from './perf/propInstancer.js';
 
 export class DungeonBuilder {
   constructor(scene) {
@@ -17,6 +20,20 @@ export class DungeonBuilder {
     this.scene.add(this.proceduralPropsGroup);
     this.torchSpots = [];
     this.materials = this.initMaterials();
+    // Step 2: repeated GLB props are batched into InstancedMeshes (one
+    // draw call per model part instead of per prop). Placements queue up
+    // while their GLB loads; finalize runs once every pending load for
+    // the current floor resolves (see _maybeFinalizeGlbProps). _glbGen
+    // guards against a floor change mid-load: stale callbacks are dropped.
+    this._glbInstancer = new PropInstancer(
+      (type, template) => this._buildGlbTemplate(type, template),
+      { tint: false } // keep the authored GLB look: no per-instance tint
+    );
+    this._glbPending = new Map(); // url -> [propDef] waiting on a load
+    this._glbInFlight = new Set(); // urls with a load outstanding
+    this._glbFinalized = false;
+    this._glbGen = 0;
+    this._glbPlacementSeq = 0;
     this.buildDungeon();
     this.loadDefaultBlenderProps();
     // Themed biome systems: per-zone prop decoration + atmosphere (fog,
@@ -578,53 +595,132 @@ export class DungeonBuilder {
       { type: 'soul_altar', modelUrl: '/assets/models/soul_altar.glb', x: 0, y: 0, z: -84, scale: 1.45 }
     ];
     defaultProps.forEach(p => this.spawnGLBProp(p));
+    // Step 2: end of batch — flush the GLB instancer (no-op while any
+    // load is still in flight; the last load callback finalizes then).
+    this._maybeFinalizeGlbProps();
   }
 
   spawnGLBProp(propDef) {
     const url = propDef.modelUrl || `/assets/models/${propDef.type}.glb`;
-    const attachModel = (gltfScene) => {
-      const instance = gltfScene.clone(true);
-      const scale = propDef.scale || 1.0;
-      instance.scale.set(scale, scale, scale);
-      instance.position.set(propDef.x || 0, propDef.y || 0, propDef.z || 0);
-      instance.rotation.y = propDef.rotY || 0;
 
-      instance.traverse((child) => {
-        if (child.isMesh) {
-          child.castShadow = true;
-          child.receiveShadow = true;
-        }
-      });
+    // Mystical base ring (individual mesh, as before — 1 draw call each).
+    const ringColor = propDef.type === 'mythic_chest' ? 0xffbb22 : (propDef.type === 'soul_altar' ? 0x00ffaa : 0xaa33ff);
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(1.1 * (propDef.scale || 1.0), 1.45 * (propDef.scale || 1.0), 24),
+      new THREE.MeshBasicMaterial({ color: ringColor, side: THREE.DoubleSide, transparent: true, opacity: 0.45 })
+    );
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.set(propDef.x || 0, 0.04, propDef.z || 0);
+    this.proceduralPropsGroup.add(ring);
 
-      // Add a mystical base ring and subtle point light to highlight the Blender 3D asset
-      const ringColor = propDef.type === 'mythic_chest' ? 0xffbb22 : (propDef.type === 'soul_altar' ? 0x00ffaa : 0xaa33ff);
-      const ring = new THREE.Mesh(
-        new THREE.RingGeometry(1.1 * scale, 1.45 * scale, 24),
-        new THREE.MeshBasicMaterial({ color: ringColor, side: THREE.DoubleSide, transparent: true, opacity: 0.45 })
+    // Step 2: repeated GLB props go through the instancer (placement,
+    // rotation and authored scale preserved exactly) instead of one
+    // cloned Group per prop. NOTE: never finalize here — when every GLB
+    // is already cached, the pending/in-flight sets are empty on the
+    // very first placement and finalizing now would lock the batch to
+    // that one prop (the rest would fall back to individual clones).
+    // Finalize happens at end of batch (loadDefaultBlenderProps /
+    // applyProceduralFloorConfig) or in the last load callback.
+    const place = () => {
+      if (this._glbFinalized) {
+        // Defensive: a placement arriving after finalize keeps the old
+        // individual-clone path so nothing is ever dropped.
+        this._attachGLBIndividual(this.glbCache[url], propDef);
+        return;
+      }
+      this._glbInstancer.addPlacement(
+        propDef.type, { id: 'glb', url },
+        propDef.x || 0, propDef.z || 0, propDef.rotY || 0,
+        this._glbPlacementSeq++, propDef.scale || 1.0, propDef.y || 0
       );
-      ring.rotation.x = -Math.PI / 2;
-      ring.position.set(propDef.x || 0, 0.04, propDef.z || 0);
-
-      this.proceduralPropsGroup.add(instance);
-      this.proceduralPropsGroup.add(ring);
     };
 
     if (this.glbCache[url]) {
-      attachModel(this.glbCache[url]);
+      place();
       return;
     }
 
+    let list = this._glbPending.get(url);
+    if (!list) { list = []; this._glbPending.set(url, list); }
+    list.push(propDef);
+    if (this._glbInFlight.has(url)) return;
+    this._glbInFlight.add(url);
+    const gen = this._glbGen;
     this.gltfLoader.load(
       url,
       (gltf) => {
+        if (gen !== this._glbGen) return; // floor changed mid-load: stale
         this.glbCache[url] = gltf.scene;
-        attachModel(gltf.scene);
+        this._glbInFlight.delete(url);
+        const queued = this._glbPending.get(url) || [];
+        this._glbPending.delete(url);
+        for (const p of queued) {
+          if (this._glbFinalized) this._attachGLBIndividual(gltf.scene, p);
+          else {
+            this._glbInstancer.addPlacement(
+              p.type, { id: 'glb', url },
+              p.x || 0, p.z || 0, p.rotY || 0,
+              this._glbPlacementSeq++, p.scale || 1.0, p.y || 0
+            );
+          }
+        }
+        this._maybeFinalizeGlbProps();
       },
       undefined,
       (err) => {
+        if (gen !== this._glbGen) return;
+        this._glbInFlight.delete(url);
+        this._glbPending.delete(url);
         console.warn('[DungeonBuilder] Fallback procedural mesh for GLB:', url, err);
+        this._maybeFinalizeGlbProps();
       }
     );
+  }
+
+  // Template builder for the GLB instancer: a clone of the cached GLB
+  // scene at the origin. Step 2: castShadow is stripped from meshes
+  // whose bounding-sphere radius is < 0.5 (shadow-map texel waste).
+  _buildGlbTemplate(type, template) {
+    const url = (template && template.url) || `/assets/models/${type}.glb`;
+    const src = this.glbCache[url];
+    if (!src) return { group: new THREE.Group(), radius: 1 };
+    const group = src.clone(true);
+    group.traverse((child) => {
+      if (!child.isMesh || !child.geometry) return;
+      child.receiveShadow = true;
+      let r = 0.3;
+      try {
+        const g = child.geometry;
+        if (!g.boundingSphere) g.computeBoundingSphere();
+        const s = child.scale;
+        const maxS = Math.max(Math.abs(s.x), Math.abs(s.y), Math.abs(s.z), 1e-6);
+        r = g.boundingSphere.radius * maxS;
+      } catch (e) { /* keep default */ }
+      child.castShadow = r >= 0.5;
+    });
+    return { group, radius: 2 };
+  }
+
+  // Old individual-clone path, kept only as the post-finalize fallback
+  // (see spawnGLBProp). Same placement/rotation/scale as before.
+  _attachGLBIndividual(gltfScene, propDef) {
+    if (!gltfScene) return;
+    const built = this._buildGlbTemplate(propDef.type, { url: propDef.modelUrl || `/assets/models/${propDef.type}.glb` });
+    const instance = built.group;
+    const scale = propDef.scale || 1.0;
+    instance.scale.set(scale, scale, scale);
+    instance.position.set(propDef.x || 0, propDef.y || 0, propDef.z || 0);
+    instance.rotation.y = propDef.rotY || 0;
+    this.proceduralPropsGroup.add(instance);
+  }
+
+  // Flush the GLB instancer into proceduralPropsGroup once every pending
+  // load for this floor has resolved (loaded or failed).
+  _maybeFinalizeGlbProps() {
+    if (this._glbFinalized) return;
+    if (this._glbPending.size > 0 || this._glbInFlight.size > 0) return;
+    this._glbFinalized = true;
+    this._glbInstancer.finalize(this.proceduralPropsGroup);
   }
 
   generateBiomeFloorTexture(biomeId) {
@@ -842,6 +938,14 @@ export class DungeonBuilder {
     this.lastDominantBiome = dominant.id;
 
     // ---- 3. GLB props (existing behavior, kept) ----
+    // Step 2: reset the GLB instancer first (disposes instance buffers)
+    // and bump the load generation so any in-flight load from the old
+    // floor is dropped instead of landing in the new one.
+    this._glbGen++;
+    this._glbPending.clear();
+    this._glbInFlight.clear();
+    this._glbFinalized = false;
+    if (this._glbInstancer) this._glbInstancer.reset();
     while (this.proceduralPropsGroup.children.length > 0) {
       const child = this.proceduralPropsGroup.children[0];
       this.proceduralPropsGroup.remove(child);
@@ -853,5 +957,8 @@ export class DungeonBuilder {
     } else {
       this.loadDefaultBlenderProps();
     }
+    // Step 2: end of batch — flush the GLB instancer (no-op while any
+    // load is still in flight; the last load callback finalizes then).
+    this._maybeFinalizeGlbProps();
   }
 }

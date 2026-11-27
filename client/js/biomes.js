@@ -44,14 +44,26 @@ export const BIOME_TEMPLATES = {
     name: 'The Sunken Crypt',
     subtitle: 'Bone vaults & cold blue mist',
     floorStyle: 'crypt',
+    // Template fog density is the PRE-TIER fallback only. At runtime
+    // Atmosphere.applyMood() keeps the quality tier's density (Low 0.0030 /
+    // Medium 0.0026 / High-Ultra 0.0022) and takes only the COLOR from here.
     fog: { color: 0x0a1626, density: 0.030 },
+    // Wet-stone floor feel: roughness/metalness/envMapIntensity applied to
+    // the canvas-textured floor material by Atmosphere._applyFloorSheen().
+    // Crypt flagstones are damp, not polished: mid roughness, low metalness.
+    floorSheen: { roughness: 0.50, metalness: 0.22, envMapIntensity: 0.7 },
+    // Sky-dome gradient top (horizon blends into the fog color).
+    skyTop: 0x03040a,
     mood: {
       ambient: 0x33465e, ambientIntensity: 0.55,
       hemiSky: 0x5a7a9a, hemiGround: 0x0b0906, hemiIntensity: 0.4,
-      accent: 0x77ccff, torchLight: 0x66aaff
+      accent: 0x77ccff, torchLight: 0xff9a40
     },
     particles: { kind: 'dust', color: 0x9fc8ee, count: 150, size: 0.13, speed: 0.35, rise: false },
-    torch: { flame: 0x88ccff, light: 0x77bbff },
+    // Torches stay WARM amber even in the cold-blue crypt: warm candlelight
+    // against cold fog is the covenant look. (Was 0x88ccff/0x77bbff — blue
+    // flames that vanished into the blue fog.)
+    torch: { flame: 0xffb347, light: 0xff9a40 },
     props: [
       { type: 'sarcophagus', min: 2, max: 4, placement: 'perimeter', radius: 1.8 },
       { type: 'bone_pile', min: 2, max: 5, placement: 'scatter', radius: 1.0 },
@@ -68,6 +80,8 @@ export const BIOME_TEMPLATES = {
     subtitle: 'Rough rock & ember-orange underlight',
     floorStyle: 'cavern',
     fog: { color: 0x160d05, density: 0.034 },
+    floorSheen: { roughness: 0.55, metalness: 0.18, envMapIntensity: 0.6 },
+    skyTop: 0x0a0503,
     mood: {
       ambient: 0x5e3a22, ambientIntensity: 0.5,
       hemiSky: 0x8a5a2a, hemiGround: 0x0d0805, hemiIntensity: 0.4,
@@ -91,6 +105,8 @@ export const BIOME_TEMPLATES = {
     subtitle: 'Anvils, lava channels & hanging chains',
     floorStyle: 'forge',
     fog: { color: 0x1a0a04, density: 0.030 },
+    floorSheen: { roughness: 0.45, metalness: 0.30, envMapIntensity: 0.8 },
+    skyTop: 0x120402,
     mood: {
       ambient: 0x6e3418, ambientIntensity: 0.55,
       hemiSky: 0x9a5a22, hemiGround: 0x100603, hemiIntensity: 0.42,
@@ -114,6 +130,10 @@ export const BIOME_TEMPLATES = {
     subtitle: 'Grand pillars, banners & braziers',
     floorStyle: 'throne',
     fog: { color: 0x0d0a16, density: 0.022 },
+    // Throne marble is the most polished floor in the dungeon: low roughness
+    // + highest env intensity reads as wet reflective stone under braziers.
+    floorSheen: { roughness: 0.32, metalness: 0.35, envMapIntensity: 0.9 },
+    skyTop: 0x070512,
     mood: {
       ambient: 0x4a3d5e, ambientIntensity: 0.6,
       hemiSky: 0x8a76aa, hemiGround: 0x0d0a08, hemiIntensity: 0.42,

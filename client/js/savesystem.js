@@ -27,6 +27,8 @@ export class SaveSystem {
           completedZones: gameState.completedZones || [],
           bossDefeated: gameState.bossDefeated || false,
           achievements: gameState.achievements || [],
+          // [Step 5] Tutorial completion travels with the save file.
+          tutorialCompleted: gameState.tutorialCompleted || false,
           secretObjectives: gameState.secretObjectives || []
         },
         stats: {

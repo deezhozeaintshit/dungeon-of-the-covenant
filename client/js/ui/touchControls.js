@@ -57,15 +57,17 @@ export function resolveTouchActive(pref, detected) {
 }
 
 // Mirrors GameControls.updateStick math: screen-space drag -> normalized
-// stick vector (x right, z down), dead zone + radius clamp.
-export function computeStickVector(dx, dy, maxRadius = 55, deadZone = 6) {
+// stick vector (x right, z down). Step 4: 3px dead zone (was 6px) with
+// rescaled magnitude so full deflection is reached exactly at the stick
+// edge — no dead band at the rim, no jump just outside the dead zone.
+export function computeStickVector(dx, dy, maxRadius = 55, deadZone = 3) {
   const dist = Math.hypot(dx, dy);
   if (dist <= deadZone) return { x: 0, z: 0 };
-  const clamped = Math.min(dist, maxRadius);
+  const mag = Math.min(1, (dist - deadZone) / (maxRadius - deadZone));
   const angle = Math.atan2(dy, dx);
   return {
-    x: (Math.cos(angle) * clamped) / maxRadius,
-    z: (Math.sin(angle) * clamped) / maxRadius
+    x: Math.cos(angle) * mag,
+    z: Math.sin(angle) * mag
   };
 }
 

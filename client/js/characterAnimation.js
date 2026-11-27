@@ -5,7 +5,10 @@
 // This module therefore drives combat animation procedurally from entity state:
 //
 //   triggerHitFlash(group)    - white-hot emissive flash on damage (hp-drop driven)
-//   triggerAttackLunge(group)  - root forward lunge synced with the arm swing
+//   triggerAttackLunge(group, strength) - root lunge synced with the arm swing:
+//                    brief windup pull-back, then the strike push; strength
+//                    > 1 (heavy) lunges longer and harder. No group
+//                    translation, so feet never slide.
 //   triggerDeathFade(group)   - tip-over + sink + opacity fade (boss death)
 //   resetDeathFade(group)     - restore after fade (boss respawn / new fight)
 //   updateCombatAnimation(group, dt) - per-frame driver, called from EntityManager.update()
@@ -32,6 +35,8 @@ export function ensureCombatAnimState(group) {
       hitFlash: 0,
       hitStrength: 1,
       lungeT: 0,
+      lungeDur: LUNGE_DURATION, // full length of the active lunge (strength-scaled)
+      lungeStrength: 1,         // 1 = light swing, >1 = heavy (longer, harder push)
       lungeBaseZ: null,
       deathT: -1,          // -1 = alive
       deathDone: false,
@@ -82,9 +87,14 @@ export function triggerHitFlash(group, strength = 1) {
   st.hitStrength = strength;
 }
 
-export function triggerAttackLunge(group) {
+export function triggerAttackLunge(group, strength = 1) {
   const st = ensureCombatAnimState(group);
-  st.lungeT = LUNGE_DURATION;
+  // Step 3: heavy swings lunge longer and harder (strength 1.6 ≈ a 2H slam);
+  // light swings keep the original 0.24s / 0.5-unit feel exactly.
+  const s = Math.max(0.2, strength || 1);
+  st.lungeDur = LUNGE_DURATION * (1 + 0.3 * Math.max(0, s - 1));
+  st.lungeStrength = s;
+  st.lungeT = st.lungeDur;
 }
 
 export function triggerDeathFade(group) {
@@ -149,10 +159,26 @@ function driveLunge(group, st, dt) {
   const pivot = u.rootBone || u.bodyRoot;
   if (!pivot) return;
   if (st.lungeBaseZ === null) st.lungeBaseZ = pivot.position.z;
-  const phase = 1 - st.lungeT / LUNGE_DURATION; // 0 -> 1
-  const push = Math.sin(phase * Math.PI) * 0.5;
+  const dur = st.lungeDur || LUNGE_DURATION;
+  const s = st.lungeStrength || 1;
+  const phase = 1 - st.lungeT / dur; // 0 -> 1
+  // Step 3: anticipation + follow-through. First 30% pulls the root BACK
+  // (windup, sells the swing); the strike pushes forward on a sine ease so
+  // the root settles exactly back to base — no snap, no foot slide (the
+  // group itself never translates; only the pivot leans).
+  let push;
+  if (phase < 0.3) {
+    const w = phase / 0.3;
+    push = -0.14 * s * Math.sin(w * Math.PI * 0.5);
+  } else {
+    const k = (phase - 0.3) / 0.7;
+    push = Math.sin(k * Math.PI) * 0.5 * s;
+  }
   pivot.position.z = st.lungeBaseZ + push;
-  if (st.lungeT === 0) pivot.position.z = st.lungeBaseZ;
+  if (st.lungeT === 0) {
+    pivot.position.z = st.lungeBaseZ;
+    st.lungeStrength = 1;
+  }
 }
 
 function driveDeath(group, st, dt) {

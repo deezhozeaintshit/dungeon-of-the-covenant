@@ -11,6 +11,10 @@ export class LootSystem {
     this.lootMeshes = new Map();
     // Phase 3 game feel: fired once per newly-appeared floor drop (drop event).
     this.onLootAdded = null;
+    // Step 4 game feel: fired once per removed floor drop (pickup, despawn,
+    // or floor clear) with { id, type, name, itemData, x, z } — informational
+    // only; the built-in pickup feedback below does not depend on it.
+    this.onLootCollected = null;
   }
 
   // Sync 3D Floor Loot, Shrines & Chests
@@ -22,6 +26,9 @@ export class LootSystem {
       if (!activeIds.has(id)) {
         this.scene.remove(mesh);
         this.lootMeshes.delete(id);
+        // Step 4 game feel: a mesh disappearing is a pickup (or a floor
+        // clear / despawn — the handler below filters those out).
+        this._handleLootCollected(id, mesh);
       }
     }
 
@@ -43,6 +50,11 @@ export class LootSystem {
   createLootMesh(l) {
     const group = new THREE.Group();
     group.position.set(l.x, 0.25, l.z);
+    // Step 4: keep the loot identity on the mesh so the removal branch can
+    // name the pickup even though the snapshot no longer carries it.
+    group.userData.lootType = l.type;
+    group.userData.lootName = l.name || (l.itemData && l.itemData.name) || null;
+    group.userData.lootItemData = l.itemData || null;
 
     if (l.type === 'gold') {
       // Golden Coin Stack
@@ -267,6 +279,75 @@ export class LootSystem {
     sprite.scale.set(3.8, 0.68, 1);
     sprite.position.y = yOffset;
     parent.add(sprite);
+  }
+
+  // Step 4 game feel: loot pickup feedback. A mesh disappearing is a
+  // pickup ONLY when it happens near the local hero — other players'
+  // pickups, floor clears and despawns remove meshes too. The server
+  // pickup radius is 2.85u (Room.js updateFloorLoot; magnet slides items
+  // in from up to 9.5u), so 3.5u is a safe local-pickup test.
+  // Feedback per type — deliberately no duplicates with what already fires:
+  //   gold: NO server floating label and NO client sound (loot_collected has
+  //         no client handler), so this adds the burst + the naming label +
+  //         the 'gold' clink here.
+  //   potion_health: server already sends the '+50% HP ELIXIR' floating
+  //         label and the client floating_text handler plays 'heal', so this
+  //         adds the burst only.
+  //   gear_drop: server sends the item floating label and main.js
+  //         gear_pickup plays 'loot' + announces, so this adds the burst
+  //         only (rarity-colored, like the drop beam).
+  //   shrines / chests / relics: interactables with their own flows — no
+  //         walk-over feedback here.
+  // The burst is the existing pooled VFX (feelFX.hitSparks — zero
+  // allocation after construction); the gold label reuses the existing
+  // combat.spawnFloatingText path (one CanvasTexture per gold pickup, same
+  // cost as every other floating-text event). Drop rates / rarity untouched.
+  _handleLootCollected(id, mesh) {
+    const u = (mesh && mesh.userData) || {};
+    const info = {
+      id,
+      type: u.lootType || null,
+      name: u.lootName || null,
+      itemData: u.lootItemData || null,
+      x: mesh ? mesh.position.x : 0,
+      z: mesh ? mesh.position.z : 0,
+    };
+    if (typeof this.onLootCollected === 'function') {
+      try { this.onLootCollected(info); } catch (e) { /* informational only */ }
+    }
+    try {
+      const type = info.type;
+      if (type !== 'gold' && type !== 'potion_health' && type !== 'gear_drop') return;
+      const app = (typeof window !== 'undefined') ? window.gameApp : null;
+      if (!app || app.gameState !== 'dungeon') return;
+      const px = info.x;
+      const pz = info.z;
+      let lx = null;
+      let lz = null;
+      try {
+        const g = app.entities && app.entities.playerMeshes
+          ? app.entities.playerMeshes.get(app.localPlayerId) : null;
+        if (g && g.position) { lx = g.position.x; lz = g.position.z; }
+      } catch (e) { /* no local position — stay silent */ }
+      if (lx == null || Math.hypot(px - lx, pz - lz) > 3.5) return;
+
+      let color = 0xffd700;
+      if (type === 'potion_health') color = 0xff2244;
+      else if (type === 'gear_drop' && info.itemData && info.itemData.color) {
+        const parsed = parseInt(String(info.itemData.color).replace('#', ''), 16);
+        if (!Number.isNaN(parsed)) color = parsed;
+      }
+      if (app.feelFX && typeof app.feelFX.hitSparks === 'function') {
+        app.feelFX.hitSparks(px, 1.0, pz, type === 'gear_drop' ? 18 : 14, color);
+      }
+      if (type === 'gold') {
+        const label = info.name ? `+${info.name}` : '+GOLD';
+        if (app.combat && typeof app.combat.spawnFloatingText === 'function') {
+          app.combat.spawnFloatingText(label, px, pz, 'combo');
+        }
+        if (app.audio && typeof app.audio.playSFX === 'function') app.audio.playSFX('gold');
+      }
+    } catch (e) { /* pickup feedback must never break loot sync */ }
   }
 
   update(dt) {

@@ -23,6 +23,10 @@
 //   Switches happen in fog, so they are seamless at play distance.
 
 import * as THREE from '/vendor/three.module.js';
+// Shared LOD tier constants (single source of truth lives in lodSystem.js;
+// the LODManager drives this instancer's decor gating from its own
+// per-frame update — see registerPropInstancer() there).
+import { PROP_DECOR_DIST, PROP_DECOR_HYST } from './lodSystem.js';
 
 // Prop types that are fully static (no atmosphere pulses, flames or lights).
 export const STATIC_PROP_TYPES = new Set([
@@ -34,10 +38,13 @@ export const STATIC_PROP_TYPES = new Set([
 ]);
 
 const VARIANTS = 1; // single template variant; per-instance rot/scale/tint is the anti-tiling mechanism
-const PROP_LOD_DIST = 55;
-const PROP_LOD_HYST = 8;
+const PROP_LOD_DIST = PROP_DECOR_DIST;
+const PROP_LOD_HYST = PROP_DECOR_HYST;
 // Parts smaller than this (local units) are "decor" for the prop LOD tier.
 const DECOR_MAX_R = 0.5;
+// Parts smaller than this never cast shadows (shadow-map texel waste;
+// the one shadow caster's frustum is tight — see atmosphere.js).
+const SHADOW_MIN_R = 0.5;
 
 // Tiny deterministic rng (self-contained; must NOT consume the level rng
 // stream, so placement sampling stays identical with instancing on/off).
@@ -65,8 +72,11 @@ const _c = new THREE.Color();
 
 export class PropInstancer {
   // buildTemplate(type, template, seed) -> { group, radius }
-  constructor(buildTemplate) {
+  // opts.tint (default true): per-instance grayscale tint variation.
+  // GLB prop batches pass tint:false to preserve the authored look.
+  constructor(buildTemplate, opts = {}) {
     this.buildTemplate = buildTemplate;
+    this._tint = opts.tint !== false;
     this.reset();
   }
 
@@ -84,7 +94,10 @@ export class PropInstancer {
 
   _key(type, template) { return `${type}|${template.id}`; }
 
-  addPlacement(type, template, x, z, rotY, placementIndex) {
+  // scaleOverride: explicit uniform scale (GLB props carry an authored
+  // scale; procedural props use the deterministic 0.92–1.12 hash scale).
+  // y: placement height (0 for floor props).
+  addPlacement(type, template, x, z, rotY, placementIndex, scaleOverride = null, y = 0) {
     const key = this._key(type, template);
     let variants = this._variants.get(key);
     if (!variants) {
@@ -93,10 +106,11 @@ export class PropInstancer {
     }
     let list = this._placements.get(key);
     if (!list) { list = []; this._placements.set(key, list); }
-    // Deterministic per-instance scale (no level-rng consumption).
+    // Deterministic per-instance scale (no level-rng consumption), unless
+    // the caller supplied an authored scale.
     const h = hashStr(`${key}#${placementIndex}`);
-    const scale = 0.92 + (h % 1000) / 1000 * 0.20;
-    list.push({ x, z, rotY, scale, variant: list.length % VARIANTS });
+    const scale = scaleOverride != null ? scaleOverride : 0.92 + (h % 1000) / 1000 * 0.20;
+    list.push({ x, z, y, rotY, scale, variant: list.length % VARIANTS });
   }
 
   _buildVariants(type, template) {
@@ -118,7 +132,9 @@ export class PropInstancer {
           geometry: g,
           material: child.material,
           matrix: child.matrixWorld.clone(),
-          castShadow: !!child.castShadow,
+          // Step 2: small/decor parts never cast shadows — the shadow
+          // map's texels are wasted on sub-0.5u geometry.
+          castShadow: !!child.castShadow && radius >= SHADOW_MIN_R,
           receiveShadow: !!child.receiveShadow,
           radius,
           decor: radius < DECOR_MAX_R,
@@ -147,12 +163,12 @@ export class PropInstancer {
           mine.forEach((pl, i) => {
             _e.set(0, pl.rotY, 0);
             _q.setFromEuler(_e);
-            _p.set(pl.x, 0, pl.z);
+            _p.set(pl.x, pl.y || 0, pl.z);
             _s.set(pl.scale, pl.scale, pl.scale);
             _m.compose(_p, _q, _s);
             _m.multiply(part.matrix);
             im.setMatrixAt(i, _m);
-            if (part.tintable) {
+            if (part.tintable && this._tint) {
               const t = 0.90 + ((hashStr(`${key}#${vi}#${i}`) % 1000) / 1000) * 0.18;
               im.setColorAt(i, _c.setRGB(t, t, t));
             }
@@ -169,7 +185,7 @@ export class PropInstancer {
           this._meshes.push(im);
           if (part.decor) decorMeshes.push(im);
         });
-        for (const pl of mine) center.add(_p.set(pl.x, 0, pl.z));
+        for (const pl of mine) center.add(_p.set(pl.x, pl.y || 0, pl.z));
       });
       center.divideScalar(Math.max(1, list.length));
       this._lodSets.set(key, { center, decorMeshes, level: 0 });

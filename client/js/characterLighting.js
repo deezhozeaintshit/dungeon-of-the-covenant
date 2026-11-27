@@ -34,6 +34,7 @@ const _rim = {
 
 const _tmpFwd = new THREE.Vector3();
 const _tmpTarget = new THREE.Vector3();
+const _tmpBehind = new THREE.Vector3(); // scratch: never allocate per frame
 
 // --- Blob contact shadows ---------------------------------------------------
 
@@ -129,7 +130,7 @@ export function updateCharacterRimLight(elapsed) {
   // behind the characters relative to the view direction: cool edge highlight.
   _tmpTarget.copy(cam.position).addScaledVector(_tmpFwd, 14);
   _rim.light.target.position.copy(_tmpTarget);
-  const behind = _tmpTarget.clone();
+  const behind = _tmpBehind.copy(_tmpTarget);
   behind.x -= _tmpFwd.x * 26;
   behind.z -= _tmpFwd.z * 26;
   behind.y += 20;

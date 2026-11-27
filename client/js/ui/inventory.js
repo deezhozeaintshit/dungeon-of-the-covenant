@@ -68,6 +68,10 @@ function injectStyles() {
   .cov-inv-delta-down{color:${T.bloodHi};font-weight:700}
   .cov-inv-delta-same{color:${T.parchmentDim}}
   .cov-inv-live{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+  .cov-inv-setline{font-size:12px;margin-top:4px;color:${T.parchment}}
+  .cov-inv-setline strong{letter-spacing:1px}
+  .cov-inv-set-active{color:${T.heal}}
+  .cov-inv-act .cov-inv-btn{padding:6px 6px;font-size:11px}
   @media (max-width:720px){.cov-inv-slots{grid-template-columns:1fr}}
   `;
   const el = document.createElement('style');
@@ -104,8 +108,9 @@ const STAT_FMT = {
 const SLOT_ICONS = { weapon: '⚔️', armor: '🛡️', relic: '🔮' };
 const SLOT_NAMES = { weapon: 'Weapon', armor: 'Armor', relic: 'Relic' };
 
-// onEquip(itemId), onUnequip(slot)
-export function initInventoryPanel({ onEquip, onUnequip } = {}) {
+// onEquip(itemId), onUnequip(slot), onSalvage(itemId),
+// onStashStore(itemId), onStashRetrieve(itemId)
+export function initInventoryPanel({ onEquip, onUnequip, onSalvage, onStashStore, onStashRetrieve } = {}) {
   injectStyles();
 
   const overlay = el('div', 'cov-inv-overlay hidden');
@@ -133,7 +138,11 @@ export function initInventoryPanel({ onEquip, onUnequip } = {}) {
   const invTitle = el('h3', 'cov-inv-sec-title', 'BACKPACK');
   const grid = el('div', 'cov-inv-grid');
 
-  frame.append(head, sub, live, eqTitle, slotRow, bonusBox, invTitle, grid);
+  // Step 5 (loot depth): account stash — store / retrieve / capacity.
+  const stashTitle = el('h3', 'cov-inv-sec-title', 'STASH (0/24)');
+  const stashGrid = el('div', 'cov-inv-grid');
+
+  frame.append(head, sub, live, eqTitle, slotRow, bonusBox, invTitle, grid, stashTitle, stashGrid);
   overlay.append(frame);
   document.body.appendChild(overlay);
 
@@ -142,8 +151,38 @@ export function initInventoryPanel({ onEquip, onUnequip } = {}) {
   tip.setAttribute('role', 'tooltip');
   document.body.appendChild(tip);
 
-  let state = { inventory: [], equipped: { weapon: null, armor: null, relic: null }, gearBonus: {}, gearScore: 0, cap: 40 };
+  let state = { inventory: [], equipped: { weapon: null, armor: null, relic: null }, gearBonus: {}, gearScore: 0, cap: 40, stash: [], stashCapacity: { tabs: 1, slotsPerTab: 24, totalSlots: 24 }, setBonuses: [] };
   const api = { isOpen: false };
+
+  // Step 5 (loot depth): pieces of a set owned across equipped + backpack.
+  // Sets have 3 pieces (server SET_PIECE_COUNT); the count drives the
+  // "Set: <name> (n/3)" line on every set item.
+  function ownedSetCount(setId) {
+    if (!setId) return 0;
+    let n = 0;
+    for (const slot of ['weapon', 'armor', 'relic']) {
+      if (state.equipped[slot] && state.equipped[slot].setId === setId) n++;
+    }
+    for (const it of state.inventory) if (it.setId === setId) n++;
+    return n;
+  }
+
+  function setLineHtml(item) {
+    if (!item.setId || !item.setName) return '';
+    const owned = ownedSetCount(item.setId);
+    const active = owned >= 2;
+    return `<div class="cov-inv-setline">Set: <strong style="color:${esc(item.color || T.parchment)}">${esc(item.setName)}</strong> ` +
+      `<span class="${active ? 'cov-inv-set-active' : ''}">(${owned}/3 owned${active ? ' — bonus active' : ''})</span></div>`;
+  }
+
+  function fmtSetBonuses() {
+    const sets = state.setBonuses || [];
+    if (!sets.length) return '';
+    const rows = sets.map(s =>
+      `<div>✦ <strong style="color:${esc(s.color || T.goldSoft)}">${esc(s.name)}</strong> (${s.pieces}/${s.total}): ${esc((s.bonuses || []).join(' · '))}</div>`
+    ).join('');
+    return `<div style="margin-top:8px"><strong>✦ SET BONUSES ACTIVE</strong><br>${rows}</div>`;
+  }
 
   function fmtBonus() {
     const b = state.gearBonus || {};
@@ -176,12 +215,18 @@ export function initInventoryPanel({ onEquip, onUnequip } = {}) {
       if (item) {
         const nm = el('p', 'cov-inv-item-name', esc(item.name));
         nm.style.color = item.color || T.parchment;
-        const sb = el('div', 'cov-inv-item-sub', `${esc(item.rarityName || item.rarity)} · GS ${item.gearScore}<br>${esc(item.summary || '')}`);
+        const sb = el('div', 'cov-inv-item-sub', `${esc(item.rarityName || item.rarity)} · GS ${item.gearScore}${item.forgeLevel ? ` · Forge ${item.forgeLevel}` : ''}<br>${esc(item.summary || '')}`);
         const btn = el('button', 'cov-inv-btn danger', 'Unequip');
         btn.type = 'button';
         btn.setAttribute('aria-label', `Unequip ${item.name}`);
         btn.addEventListener('click', (e) => { e.stopPropagation(); if (onUnequip) onUnequip(slot); });
-        card.append(nm, sb, btn);
+        card.append(nm, sb);
+        if (item.setId) {
+          const setEl = el('div', 'cov-inv-setline');
+          setEl.innerHTML = setLineHtml(item);
+          card.append(setEl);
+        }
+        card.append(btn);
       } else {
         card.append(el('div', 'cov-inv-empty', '— empty —'));
       }
@@ -233,16 +278,36 @@ export function initInventoryPanel({ onEquip, onUnequip } = {}) {
       return;
     }
     for (const item of state.inventory) {
-      const card = el('button', 'cov-inv-card');
-      card.type = 'button';
+      // Card is a div (not a <button>) so it can hold real action buttons.
+      const card = el('div', 'cov-inv-card');
+      card.tabIndex = 0;
+      card.setAttribute('role', 'button');
       card.setAttribute('aria-label', itemAriaLabel(item, `Equip ${SLOT_NAMES[item.slot] || item.slot}`));
       card.innerHTML =
         `<div class="cov-inv-rarity" style="color:${esc(item.color || T.parchment)}">${esc(item.rarityName || item.rarity)}</div>` +
         `<div class="cov-inv-gs-tag">GS ${item.gearScore}</div>` +
         `<div class="cov-inv-item-name">${esc(item.name)}</div>` +
-        `<div class="cov-inv-item-sub">${esc(item.summary || '')}</div>` +
-        `<div class="cov-inv-act"><span class="cov-inv-btn" aria-hidden="true" style="text-align:center;display:block">EQUIP</span></div>`;
+        `<div class="cov-inv-item-sub">${esc(item.summary || '')}${item.forgeLevel ? ` · Forge ${item.forgeLevel}` : ''}</div>` +
+        setLineHtml(item);
+      const act = el('div', 'cov-inv-act');
+      const equipBtn = el('button', 'cov-inv-btn', 'EQUIP');
+      equipBtn.type = 'button';
+      equipBtn.setAttribute('aria-label', `Equip ${item.name}`);
+      equipBtn.addEventListener('click', (e) => { e.stopPropagation(); if (onEquip) onEquip(item.id); announce(`Equipping ${item.name}…`); });
+      const stashBtn = el('button', 'cov-inv-btn', 'STASH');
+      stashBtn.type = 'button';
+      stashBtn.setAttribute('aria-label', `Store ${item.name} in stash`);
+      stashBtn.addEventListener('click', (e) => { e.stopPropagation(); if (onStashStore) onStashStore(item.id); announce(`Stashing ${item.name}…`); });
+      const salvBtn = el('button', 'cov-inv-btn danger', 'SALVAGE');
+      salvBtn.type = 'button';
+      salvBtn.setAttribute('aria-label', `Salvage ${item.name} into Covenant Shards`);
+      salvBtn.addEventListener('click', (e) => { e.stopPropagation(); if (onSalvage) onSalvage(item.id); announce(`Salvaging ${item.name}…`); });
+      act.append(equipBtn, stashBtn, salvBtn);
+      card.append(act);
       card.addEventListener('click', () => { if (onEquip) onEquip(item.id); announce(`Equipping ${item.name}…`); });
+      card.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (onEquip) onEquip(item.id); announce(`Equipping ${item.name}…`); }
+      });
       card.addEventListener('mouseenter', () => showTip(item, card));
       card.addEventListener('mouseleave', hideTip);
       card.addEventListener('focus', () => showTip(item, card));
@@ -251,12 +316,41 @@ export function initInventoryPanel({ onEquip, onUnequip } = {}) {
     }
   }
 
+  // Step 5 (loot depth): stash grid — stashed items with a RETRIEVE button.
+  function renderStash() {
+    stashGrid.innerHTML = '';
+    const cap = state.stashCapacity || { tabs: 1, slotsPerTab: 24, totalSlots: 24 };
+    stashTitle.textContent = `STASH (${state.stash.length}/${cap.totalSlots}) — ${cap.tabs} tab${cap.tabs === 1 ? '' : 's'} · persists with your account`;
+    if (!state.stash.length) {
+      stashGrid.append(el('div', 'cov-inv-empty', 'Stash is empty. Store gear here to keep it between runs — stash persists with your account.'));
+      return;
+    }
+    for (const item of state.stash) {
+      const card = el('div', 'cov-inv-card');
+      card.innerHTML =
+        `<div class="cov-inv-rarity" style="color:${esc(item.color || T.parchment)}">${esc(item.rarityName || item.rarity)}</div>` +
+        `<div class="cov-inv-gs-tag">GS ${item.gearScore}</div>` +
+        `<div class="cov-inv-item-name">${esc(item.name)}</div>` +
+        `<div class="cov-inv-item-sub">${esc(item.summary || '')}${item.forgeLevel ? ` · Forge ${item.forgeLevel}` : ''}</div>` +
+        setLineHtml(item);
+      const act = el('div', 'cov-inv-act');
+      const retBtn = el('button', 'cov-inv-btn', 'RETRIEVE');
+      retBtn.type = 'button';
+      retBtn.setAttribute('aria-label', `Retrieve ${item.name} from stash`);
+      retBtn.addEventListener('click', (e) => { e.stopPropagation(); if (onStashRetrieve) onStashRetrieve(item.id); announce(`Retrieving ${item.name}…`); });
+      act.append(retBtn);
+      card.append(act);
+      stashGrid.append(card);
+    }
+  }
+
   function render() {
     gsLine.innerHTML = `Gear Score: <strong>${state.gearScore}</strong> &nbsp;·&nbsp; Backpack ${state.inventory.length}/${state.cap}`;
     invTitle.textContent = `BACKPACK (${state.inventory.length}/${state.cap})`;
     renderSlots();
-    bonusBox.innerHTML = `<strong>⚔️ GEAR BONUSES</strong><br>${esc(fmtBonus())}`;
+    bonusBox.innerHTML = `<strong>⚔️ GEAR BONUSES</strong><br>${esc(fmtBonus())}${fmtSetBonuses()}`;
     renderGrid();
+    renderStash();
   }
 
   api.update = (data = {}) => {
@@ -265,9 +359,20 @@ export function initInventoryPanel({ onEquip, onUnequip } = {}) {
       equipped: data.equipped || { weapon: null, armor: null, relic: null },
       gearBonus: data.gearBonus || {},
       gearScore: Number(data.gearScore || 0),
-      cap: Number(data.cap || 40)
+      cap: Number(data.cap || 40),
+      stash: state.stash,
+      stashCapacity: state.stashCapacity,
+      setBonuses: Array.isArray(data.setBonuses) ? data.setBonuses : []
     };
     render();
+  };
+
+  // Step 5 (loot depth): authoritative stash state from the stash_update
+  // message. Kept separate from inventory_update so either can arrive first.
+  api.updateStash = (data = {}) => {
+    state.stash = Array.isArray(data.stash) ? data.stash : [];
+    if (data.capacity) state.stashCapacity = data.capacity;
+    renderStash();
   };
 
   api.show = () => {

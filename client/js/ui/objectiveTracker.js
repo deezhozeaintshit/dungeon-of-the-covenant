@@ -7,6 +7,15 @@ import { COVENANT_THEME } from './theme.js?v=5.0';
 
 const T = COVENANT_THEME;
 
+// Step 4 game feel: click sound through the existing audio manager
+// (playSFX('ui_click')). No-op before the audio arm gate.
+function playUiClick() {
+  try {
+    const aud = window.gameApp && window.gameApp.audio;
+    if (aud && typeof aud.playSFX === 'function') aud.playSFX('ui_click');
+  } catch (e) { /* press feedback must never break the toggle */ }
+}
+
 const TYPE_ICON = {
   SLAY_WARDEN: '⚔️',
   DESTROY_SHRINES: '💥',
@@ -166,6 +175,7 @@ export function initObjectiveTracker({ game, network } = {}) {
       <div class="ot-list" id="ot-list"></div>`;
     document.body.appendChild(panel);
     document.getElementById('ot-head').addEventListener('click', () => {
+      playUiClick();
       state.collapsed = !state.collapsed;
       document.getElementById('ot-list')?.classList.toggle('collapsed', state.collapsed);
       document.getElementById('ot-toggle').textContent = state.collapsed ? '+' : '−';

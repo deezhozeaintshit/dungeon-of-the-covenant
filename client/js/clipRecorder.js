@@ -137,6 +137,10 @@ export function buildShareText({ hook = SHARE_HOOKS.manual, gameUrl = GAME_URL, 
 export class ClipRecorder {
   constructor({
     perfMonitor = null,
+    // Optional renderer-quality provider, () => 'off' | 'low' | 'medium' | 'high'
+    // (GameRenderer.qualityEffective). When supplied it decides the low-tier
+    // throttle; otherwise the perfMonitor-derived capture profile does.
+    getQualityTier = null,
     windowMs = CLIP_WINDOW_MS,
     MediaRecorderCtor = (typeof window !== 'undefined' ? window.MediaRecorder : undefined),
     createCanvas = () => document.createElement('canvas'),
@@ -145,6 +149,7 @@ export class ClipRecorder {
     profileRecheckMs = 10000,
   } = {}) {
     this.perfMonitor = perfMonitor;
+    this.getQualityTier = typeof getQualityTier === 'function' ? getQualityTier : null;
     this.buffer = new ClipRingBuffer(windowMs);
     this.MediaRecorderCtor = MediaRecorderCtor;
     this.createCanvas = createCanvas;
@@ -163,6 +168,8 @@ export class ClipRecorder {
     this.profileName = 'good';
     this.lastCopyAt = 0;
     this.lastProfileCheckAt = 0;
+    // Step 2 (mobile perf): frame counter for the low-tier capture throttle.
+    this._frameCount = 0;
     this.mimeType = '';
     this.errorInfo = '';
   }
@@ -249,15 +256,39 @@ export class ClipRecorder {
     return true;
   }
 
+  // Step 2 (mobile perf): Low/Medium tier? Prefers the renderer quality
+  // when a provider was injected (main.js can pass
+  // () => this.renderer.qualityEffective); otherwise falls back to the
+  // perfMonitor-derived capture profile ('acceptable'/'poor' are the low end).
+  _isLowTier() {
+    if (this.getQualityTier) {
+      const q = this.getQualityTier();
+      if (q === 'low' || q === 'medium') return true;
+      if (q === 'high' || q === 'off') return false;
+    }
+    return this.profileName === 'acceptable' || this.profileName === 'poor';
+  }
+
   // Called from the game render loop right after the frame renders, so the
   // WebGL backbuffer is still valid (no preserveDrawingBuffer dependency).
   // Frame-skips internally to the profile fps; drawImage of a downscaled
   // copy is a single cheap blit.
   captureTick() {
+    // Idle (or paused/unsupported/error): no work at all — the mirror is
+    // never touched unless the recorder is actually buffering.
     if (this.state !== 'buffering' || !this.mirrorCtx || !this.sourceCanvas) return;
     const t = this.now();
-    const minInterval = 1000 / Math.max(1, this.profile.fps);
-    if (t - this.lastCopyAt < minInterval) return;
+    if (this._isLowTier()) {
+      // Low/Medium tiers: at most one downscale every 3rd frame, counted
+      // in frames (not wall-clock — the time gate alone still allows a copy
+      // per frame when the profile fps is high). This replaces the time gate
+      // on low tiers so the cadence follows the real frame rate.
+      this._frameCount++;
+      if (this._frameCount % 3 !== 0) return;
+    } else {
+      const minInterval = 1000 / Math.max(1, this.profile.fps);
+      if (t - this.lastCopyAt < minInterval) return;
+    }
     this.lastCopyAt = t;
     try {
       this.mirrorCtx.drawImage(this.sourceCanvas, 0, 0, this.mirror.width, this.mirror.height);

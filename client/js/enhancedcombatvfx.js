@@ -1,5 +1,6 @@
 // enhancedcombatvfx.js - Pooled AAA particle engine for hit sparks, death bursts,
-// loot beams, shockwave rings and the damage vignette.
+// loot beams, shockwave rings, weapon trails, the damage vignette, the
+// low-health vignette and the kill flash.
 //
 // Phase 3 rewrite: the old implementation created one Mesh per particle and
 // allocated Vector3s every frame, so it could never ship in the hot loop. This
@@ -157,6 +158,150 @@ export class ParticlePool {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Pooled weapon trails (Step 3 AAA visuals).
+//
+// A swing leaves a short ribbon between the weapon's grip and tip, sampled
+// every frame while the swing is live. Fixed pool, preallocated geometry,
+// zero allocation after construction: each trail owns one ribbon mesh whose
+// position buffer is rewritten from a fixed ring of (tip, base) samples.
+// Gold for heroes, blood-red for the boss, ember for mobs (see entities.js).
+// ---------------------------------------------------------------------------
+const TRAIL_SEGMENTS = 14;
+const TRAIL_CAPACITY = 10; // headless dungeon showed 6/6 slots busy in live combat — 10 stays trivial (10 tiny ribbon meshes, only active ones draw)
+
+export class WeaponTrailPool {
+  constructor(scene, capacity = TRAIL_CAPACITY, segments = TRAIL_SEGMENTS) {
+    this.scene = scene;
+    this.capacity = capacity;
+    this.segments = segments;
+    this.trails = [];
+    // One shared index buffer: a quad strip down the ribbon.
+    const idx = [];
+    for (let i = 0; i < segments - 1; i++) {
+      const a = i * 2;
+      idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+    for (let t = 0; t < capacity; t++) {
+      const geo = new THREE.BufferGeometry();
+      const attr = new THREE.BufferAttribute(new Float32Array(segments * 2 * 3), 3);
+      attr.setUsage(THREE.DynamicDrawUsage);
+      geo.setAttribute('position', attr);
+      geo.setIndex(idx);
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xffffff, transparent: true, opacity: 0,
+        blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.frustumCulled = false;
+      mesh.visible = false;
+      mesh.renderOrder = 19;
+      scene.add(mesh);
+      this.trails.push({
+        mesh, mat, attr,
+        tipHist: new Float32Array(segments * 3),
+        baseHist: new Float32Array(segments * 3),
+        life: 0, maxLife: 1, active: false, priority: 0
+      });
+    }
+  }
+
+  get activeCount() {
+    let n = 0;
+    for (const t of this.trails) if (t.active) n++;
+    return n;
+  }
+
+  // Begin a trail at the weapon's CURRENT grip (base) / tip. The caller
+  // samples every frame until the swing ends. Returns the slot index, or -1
+  // when the pool is exhausted (drop, never allocate). tip/base are
+  // {x, y, z} world positions — read immediately, never retained.
+  // priority > 0 (heroes, boss) steals the oldest priority-0 trail when the
+  // pool is full, so the swings the player actually watches never vanish
+  // behind a mob swarm; priority-0 (mobs) just drops.
+  start(colorHex, life, tip, base, priority = 0) {
+    let slot = null;
+    for (const t of this.trails) { if (!t.active) { slot = t; break; } }
+    if (!slot && priority > 0) {
+      let oldest = null;
+      for (const t of this.trails) {
+        if (t.priority > 0) continue;
+        if (!oldest || t.life < oldest.life) oldest = t;
+      }
+      slot = oldest;
+    }
+    if (!slot) return -1;
+    slot.active = true;
+    slot.priority = priority;
+    slot.life = slot.maxLife = Math.max(0.05, life);
+    slot.mat.color.setHex(colorHex);
+    slot.mat.opacity = 0.9;
+    slot.mesh.visible = true;
+    // Seed history with the current pose so the ribbon never streaks from origin.
+    for (let i = 0; i < this.segments; i++) {
+      const o = i * 3;
+      slot.tipHist[o] = tip.x; slot.tipHist[o + 1] = tip.y; slot.tipHist[o + 2] = tip.z;
+      slot.baseHist[o] = base.x; slot.baseHist[o + 1] = base.y; slot.baseHist[o + 2] = base.z;
+    }
+    this._writePositions(slot);
+    return this.trails.indexOf(slot);
+  }
+
+  // Push one new (tip, base) sample; the oldest drops off. No allocation.
+  sample(slotIndex, tip, base) {
+    const slot = this.trails[slotIndex];
+    if (!slot || !slot.active) return;
+    slot.tipHist.copyWithin(0, 3);
+    slot.baseHist.copyWithin(0, 3);
+    const o = (this.segments - 1) * 3;
+    slot.tipHist[o] = tip.x; slot.tipHist[o + 1] = tip.y; slot.tipHist[o + 2] = tip.z;
+    slot.baseHist[o] = base.x; slot.baseHist[o + 1] = base.y; slot.baseHist[o + 2] = base.z;
+    this._writePositions(slot);
+  }
+
+  // Rebuild the ribbon from history. The old end pinches toward the grip so
+  // the trail tapers to a point instead of ending in a hard edge.
+  _writePositions(slot) {
+    const arr = slot.attr.array;
+    const n = this.segments;
+    for (let i = 0; i < n; i++) {
+      const k = i / (n - 1); // 0 = oldest, 1 = newest
+      const w = 0.12 + 0.88 * k;
+      const i3 = i * 3, v = i * 6;
+      const tx = slot.tipHist[i3], ty = slot.tipHist[i3 + 1], tz = slot.tipHist[i3 + 2];
+      const bx = slot.baseHist[i3], by = slot.baseHist[i3 + 1], bz = slot.baseHist[i3 + 2];
+      arr[v] = bx + (tx - bx) * w; arr[v + 1] = by + (ty - by) * w; arr[v + 2] = bz + (tz - bz) * w;
+      arr[v + 3] = bx; arr[v + 4] = by; arr[v + 5] = bz;
+    }
+    slot.attr.needsUpdate = true;
+  }
+
+  update(dt) {
+    for (const slot of this.trails) {
+      if (!slot.active) continue;
+      slot.life -= dt;
+      if (slot.life <= 0) {
+        slot.active = false;
+        slot.priority = 0;
+        slot.mesh.visible = false;
+        slot.mat.opacity = 0;
+        continue;
+      }
+      const t = slot.life / slot.maxLife;
+      slot.mat.opacity = 0.9 * t * t;
+    }
+  }
+
+  dispose(scene) {
+    for (const slot of this.trails) {
+      scene.remove(slot.mesh);
+      slot.mesh.geometry.dispose();
+      slot.mat.dispose();
+    }
+    this.trails.length = 0;
+  }
+}
+
 // Scratch color (no allocation in hot paths)
 const _c = { r: 0, g: 0, b: 0 };
 function hexToRgb(hex) {
@@ -177,6 +322,8 @@ export class EnhancedCombatVFX {
     this._initBeamPool();
     this._initRingPool();
     this._initVignette();
+    this._initLowHealth();
+    this._initKillFlash();
   }
 
   // -- Quality ---------------------------------------------------------------
@@ -291,6 +438,74 @@ export class EnhancedCombatVFX {
     this.vignette = Math.min(0.9, Math.max(this.vignette, strength * 0.85));
   }
 
+  // -- Low-health vignette (Step 3, was missing) ------------------------------
+  // Persistent pulsing red edge while the local player is under 30% HP.
+  // Unlike the damage pulse (one hit), this stays on until healed — the
+  // "you are about to die" signal. Driven by setLowHealth(hpFrac) every
+  // snapshot tick (entities.js syncPlayers); update() does the pulsing.
+  _initLowHealth() {
+    this.lowHealth = 0; // 0..1 urgency (0 = healthy / hidden)
+    this._lowHealthT = 0;
+    this._lowHealthShown = -1;
+    this.lowHealthEl = null;
+    if (typeof document !== 'undefined') {
+      const el = document.createElement('div');
+      el.id = 'low-health-vignette';
+      el.setAttribute('aria-hidden', 'true');
+      el.style.cssText = [
+        'position:fixed', 'inset:0', 'pointer-events:none', 'z-index:39',
+        'opacity:0',
+        'background:radial-gradient(ellipse at center, rgba(160,0,0,0) 38%, rgba(150,0,0,0.5) 72%, rgba(110,0,0,0.8) 100%)',
+        'transition:none'
+      ].join(';');
+      document.body.appendChild(el);
+      this.lowHealthEl = el;
+    }
+  }
+
+  // hpFrac: current HP / max HP (0..1). Level ramps 0 at 30% HP to 1 at 0 HP.
+  setLowHealth(hpFrac) {
+    if (typeof hpFrac !== 'number' || Number.isNaN(hpFrac)) return;
+    const f = Math.max(0, Math.min(1, hpFrac));
+    this.lowHealth = f < 0.3 ? 1 - f / 0.3 : 0;
+  }
+
+  // -- Kill flash (Step 3, was missing) ----------------------------------------
+  // Full-screen gold flash on boss kills / level-ups (fired from grandBurst
+  // below; killFlash() is also callable directly). One reused DOM div, fades
+  // in update() — no WebGL cost, no allocation per flash.
+  _initKillFlash() {
+    this._flash = 0;
+    this._flashShown = -1;
+    this.flashEl = null;
+    if (typeof document !== 'undefined') {
+      const el = document.createElement('div');
+      el.id = 'kill-flash';
+      el.setAttribute('aria-hidden', 'true');
+      el.style.cssText = [
+        'position:fixed', 'inset:0', 'pointer-events:none', 'z-index:41',
+        'opacity:0',
+        'background:radial-gradient(ellipse at center, rgba(255,233,168,0.55) 0%, rgba(255,215,0,0.28) 55%, rgba(255,215,0,0.12) 100%)',
+        'transition:none'
+      ].join(';');
+      document.body.appendChild(el);
+      this.flashEl = el;
+    }
+  }
+
+  // colorHex tints the flash (gold default); strength 0..1 peak opacity.
+  // A stronger flash overrides a weaker one, never the reverse.
+  killFlash(colorHex = 0xffe9a8, strength = 0.5) {
+    if (!(strength > 0)) return;
+    this._flash = Math.max(this._flash, Math.min(1, strength));
+    if (this.flashEl) {
+      hexToRgb(colorHex);
+      const r = Math.round(_c.r * 255), g = Math.round(_c.g * 255), b = Math.round(_c.b * 255);
+      this.flashEl.style.background =
+        `radial-gradient(ellipse at center, rgba(${r},${g},${b},0.55) 0%, rgba(${r},${g},${b},0.28) 55%, rgba(${r},${g},${b},0.12) 100%)`;
+    }
+  }
+
   // -- Core combat feedback -----------------------------------------------------
   // Hit sparks: fired by the damage listener on every real hp drop.
   hitSparks(x, y, z, amount = 20, colorHex = 0xffcc66) {
@@ -306,6 +521,20 @@ export class EnhancedCombatVFX {
         0.35 + Math.random() * 0.35, 0.5 + Math.random() * 0.5,
         hot ? 1 : _c.r, hot ? 0.95 : _c.g, hot ? 0.75 : _c.b,
         9, 2.2, 0.95
+      );
+    }
+    // Blood flecks (Step 3): a few dark-red debris particles ride every hit
+    // so impacts read as flesh hits, not just sparks. createBloodSplash
+    // stays the big dedicated blood burst; this is the per-hit garnish.
+    const nb = this._budgeted(4);
+    for (let i = 0; i < nb; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 1 + Math.random() * 3;
+      this.debris.spawn(
+        x, y + 0.6, z,
+        Math.cos(a) * sp, 1.5 + Math.random() * 2.5, Math.sin(a) * sp,
+        0.4 + Math.random() * 0.3, 0.3 + Math.random() * 0.25,
+        0.5, 0.02, 0.03, 11, 1.3, 0.95
       );
     }
   }
@@ -346,6 +575,8 @@ export class EnhancedCombatVFX {
     }
     this.shockwaveRing(x, z, colorHex, 8, 0.8);
     this.shockwaveRing(x, z, 0xffffff, 5, 0.5);
+    // Step 3: boss kills / level-ups get the gold kill flash with the burst.
+    this.killFlash(0xffe9a8, 0.32);
   }
 
   // -- Preset spell effects (original API, now pooled) ---------------------------
@@ -518,6 +749,33 @@ export class EnhancedCombatVFX {
       this.vignette = 0;
       if (this.vignetteEl) this.vignetteEl.style.opacity = '0';
     }
+
+    // Low-health vignette: persistent pulse while under 30% HP. Opacity is
+    // only written when it moves >0.01 (one tiny string per frame max, and
+    // usually none) — no per-frame allocation in the steady state.
+    if (this.lowHealth > 0) {
+      this._lowHealthT += dt;
+      const target = (0.20 + 0.13 * Math.sin(this._lowHealthT * 3.6)) * this.lowHealth;
+      if (Math.abs(target - this._lowHealthShown) > 0.01) {
+        this._lowHealthShown = target;
+        if (this.lowHealthEl) this.lowHealthEl.style.opacity = target.toFixed(3);
+      }
+    } else if (this._lowHealthShown !== 0) {
+      this._lowHealthShown = 0;
+      if (this.lowHealthEl) this.lowHealthEl.style.opacity = '0';
+    }
+
+    // Kill-flash decay (fast: ~0.45s from full strength).
+    if (this._flash > 0) {
+      this._flash = Math.max(0, this._flash - dt * 2.2);
+      if (Math.abs(this._flash - this._flashShown) > 0.01) {
+        this._flashShown = this._flash;
+        if (this.flashEl) this.flashEl.style.opacity = this._flash.toFixed(3);
+      }
+    } else if (this._flashShown !== 0) {
+      this._flashShown = 0;
+      if (this.flashEl) this.flashEl.style.opacity = '0';
+    }
   }
 
   // Pool stats for the performance monitor HUD.
@@ -541,5 +799,7 @@ export class EnhancedCombatVFX {
     this.beamRingGeo.dispose();
     this.ringGeo.dispose();
     if (this.vignetteEl) this.vignetteEl.remove();
+    if (this.lowHealthEl) this.lowHealthEl.remove();
+    if (this.flashEl) this.flashEl.remove();
   }
 }

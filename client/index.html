@@ -6,6 +6,9 @@
   <meta name="theme-color" content="#0a0712">
   <meta name="description" content="Dungeon of the Covenant — real-time co-op multiplayer ARPG for 2-8 players. Choose your covenant class and descend.">
   <title>DUNGEON OF THE COVENANT | Real-Time Multiplayer ARPG</title>
+  <!-- [Step 2] No favicon file ships with the game; silence the /favicon.ico
+       404 console error on every load with an empty inline icon. -->
+  <link rel="icon" href="data:,">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800;900&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -17,7 +20,8 @@
   <script type="importmap">
     {
       "imports": {
-        "three": "/vendor/three.module.js"
+        "three": "/vendor/three.module.min.js",
+        "/vendor/three.module.js": "/vendor/three.module.min.js"
       }
     }
   </script>
@@ -41,6 +45,10 @@
         <div id="loading-progress-fill" class="loading-fill"></div>
       </div>
       <div id="loading-progress-text" class="loading-pct">0%</div>
+      <!-- [Step 2] Live stage / asset label: main.js writes the current boot
+           stage or the file actually being fetched here, while the % above
+           stays a real number. Inline-styled: style.css is out of scope. -->
+      <div id="loading-asset-name" class="loading-asset" style="min-height:1.2em;font-size:.8rem;letter-spacing:.04em;color:#b8a97a;opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:88vw;margin:2px auto 0;">Waking the dungeon…</div>
       <div class="loading-tip-box">
         <span id="loading-tip-label" class="loading-tip-label">COVENANT WISDOM</span>
         <p id="loading-lore-tip" class="loading-tip">Tar Bombs ignite when touched by fire — coat the floor, then burn it.</p>
@@ -257,9 +265,19 @@
           <span class="secret-icon">⚒️</span>
           <span class="secret-label">FORGE</span>
         </button>
+        <!-- [Step 5] Achievements panel (rewards: soul shards + titles). -->
+        <button id="btn-achievements" class="secret-tab-btn" title="Achievements & Rewards">
+          <span class="secret-icon">🏆</span>
+          <span class="secret-label">DEEDS</span>
+        </button>
         <button id="btn-secret-toggle" class="secret-tab-btn" title="Toggle Secret Objective">
           <span class="secret-icon">📜</span>
           <span class="secret-label">SECRET</span>
+        </button>
+        <!-- Step 5 (systems): one-tap quest log (chain + daily/weekly challenges). -->
+        <button id="btn-quest-log" class="secret-tab-btn" title="Open Quest Log: covenant quest chain and daily / weekly challenges" aria-label="Open quest log">
+          <span class="secret-icon">🗺️</span>
+          <span class="secret-label">QUESTS</span>
         </button>
         <button id="btn-audio-toggle" class="secret-tab-btn" title="Toggle Studio Orchestral Music & SFX [M]">
           <span class="secret-icon">🔊</span>
@@ -297,25 +315,34 @@
       <button id="btn-min-quest" title="Minimize / Hide Quest Banner">−</button>
     </div>
 
-    <!-- Forge drawer -->
+    <!-- Forge drawer — Step 5: real crafting station (salvage + recipes). -->
     <div id="forge-panel" class="secret-card hidden">
       <div class="secret-card-inner">
         <button id="btn-close-forge-x" class="card-x" title="Close Forge">✖</button>
         <span class="secret-stamp gold">⚒️ COVENANT SOUL-FORGE</span>
         <h3>Temper Gear &amp; Relics</h3>
-        <p class="card-blurb">Spend dungeon Gold to empower your hero mid-run.</p>
+        <p class="card-blurb">Salvage unwanted gear in your Backpack (I) into Covenant Shards, then work the forge. Every working costs shards <em>and</em> gold.</p>
+        <div id="forge-craft-readout" style="margin:6px 0 10px;font-size:14px;">
+          <span id="forge-gold-readout">💰 0g</span> &nbsp;·&nbsp;
+          <span id="forge-shards-readout">🔷 0 Covenant Shards</span> &nbsp;·&nbsp;
+          <span id="forge-elixirs-readout">🧪 0 Elixirs</span>
+        </div>
         <div class="forge-options">
-          <button id="btn-forge-weapon" class="btn-sm forge-btn forge-weapon">
-            <span>⚔️ Temper Weapon (+25% DMG)</span>
-            <span id="forge-weapon-cost">80g</span>
+          <button id="btn-craft-temper" class="btn-sm forge-btn forge-weapon">
+            <span>⚔️ Temper Weapon (+10% DMG, +1 Forge Rank)</span>
+            <span id="forge-temper-cost">40🔷 + 100g</span>
           </button>
-          <button id="btn-forge-armor" class="btn-sm forge-btn forge-armor">
-            <span>🛡️ Temper Armor (+180 Max HP)</span>
-            <span id="forge-armor-cost">80g</span>
+          <button id="btn-craft-elixir" class="btn-sm forge-btn forge-elixir">
+            <span>🧪 Brew Elixir of Mending (heal 50% HP)</span>
+            <span id="forge-elixir-cost">15🔷 + 40g</span>
           </button>
-          <button id="btn-forge-elixir" class="btn-sm forge-btn forge-elixir">
-            <span>🧪 Covenant Surge (Party Heal + CDs)</span>
-            <span>60g</span>
+          <button id="btn-craft-reroll" class="btn-sm forge-btn forge-armor">
+            <span>🎲 Re-roll Weapon Affix</span>
+            <span id="forge-reroll-cost">25🔷 + 60g</span>
+          </button>
+          <button id="btn-use-elixir" class="btn-sm forge-btn forge-elixir">
+            <span>🧪 Drink Elixir of Mending (+50% HP now)</span>
+            <span id="forge-use-elixir-count">0 carried</span>
           </button>
         </div>
         <div id="hud-relics-summary">

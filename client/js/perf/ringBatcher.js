@@ -44,6 +44,11 @@ export class RingBatcher {
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.mesh.frustumCulled = false; // instances span the dungeon
     this.mesh.count = 0;
+    // Step 2 (mobile perf): ring colors only change when entries are
+    // registered/unregistered (mob spawn/despawn or type change) — never
+    // per frame. Track a dirty flag so update() skips the setColorAt loop
+    // and the instanceColor buffer upload on frames where nothing changed.
+    this._colorsDirty = true;
     this._m = new THREE.Matrix4();
     this._p = new THREE.Vector3();
     this._q = new THREE.Quaternion();
@@ -61,11 +66,16 @@ export class RingBatcher {
   register(group, colorHex) {
     this.unregister(group);
     this.entries.push({ group, color: new THREE.Color(colorHex) });
+    this._colorsDirty = true;
   }
 
   unregister(group) {
     const i = this.entries.findIndex((e) => e.group === group);
-    if (i >= 0) this.entries.splice(i, 1);
+    if (i >= 0) {
+      this.entries.splice(i, 1);
+      // Indices shift, so every surviving instance's color slot moves too.
+      this._colorsDirty = true;
+    }
   }
 
   has(group) {
@@ -92,11 +102,16 @@ export class RingBatcher {
       }
       this._m.compose(this._p, this._q, this._s);
       this.mesh.setMatrixAt(i, this._m);
-      this.mesh.setColorAt(i, e.color);
     }
     this.mesh.count = n;
     this.mesh.instanceMatrix.needsUpdate = true;
-    if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+    // Colors change only on register/unregister (see _colorsDirty): skip the
+    // setColorAt loop and the instanceColor upload on all other frames.
+    if (this._colorsDirty) {
+      for (let i = 0; i < n; i++) this.mesh.setColorAt(i, this.entries[i].color);
+      if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+      this._colorsDirty = false;
+    }
   }
 
   dispose() {

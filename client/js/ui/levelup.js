@@ -10,6 +10,73 @@ import { COVENANT_THEME as T } from './theme.js';
 const $ = (id) => document.getElementById(id);
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 
+// Step 4 game feel: click sound through the existing audio manager
+// (playSFX('ui_click')). No-op before the audio arm gate.
+function playUiClick() {
+  try {
+    const aud = window.gameApp && window.gameApp.audio;
+    if (aud && typeof aud.playSFX === 'function') aud.playSFX('ui_click');
+  } catch (e) { /* press feedback must never break the button */ }
+}
+
+// Step 4 level-up celebration elements (created once, reused): a big slam
+// banner above the modal + a brief gold flash. pointer-events:none, so they
+// can never trap input; both auto-hide. The gold burst + fanfare already
+// fire from main.js (level_up / level_up_choices handlers) and are NOT
+// replayed here. The brief slow-mo is the existing HitStop hook
+// (renderer.triggerHitStop) — no new time-scale system.
+let slamEl = null;
+let flashEl = null;
+let slamTimer = null;
+let flashTimer = null;
+function ensureCelebrationEls() {
+  if (typeof document === 'undefined') return;
+  if (!slamEl) {
+    slamEl = document.createElement('div');
+    slamEl.id = 'cov-levelup-slam';
+    slamEl.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(slamEl);
+  }
+  if (!flashEl) {
+    flashEl = document.createElement('div');
+    flashEl.id = 'cov-levelup-flash';
+    flashEl.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(flashEl);
+  }
+}
+function reducedMotionOn() {
+  try {
+    const app = window.gameApp;
+    if (app && app.qol && app.qol.features && app.qol.features.reducedMotion) return true;
+    return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  } catch (e) { return false; }
+}
+function celebrateLevelUp(level) {
+  ensureCelebrationEls();
+  if (slamEl) {
+    slamEl.textContent = `✦ LEVEL ${level} ✦`;
+    slamEl.classList.remove('show');
+    void slamEl.offsetWidth; // restart the animation on repeat level-ups
+    slamEl.classList.add('show');
+    if (slamTimer) clearTimeout(slamTimer);
+    slamTimer = setTimeout(() => slamEl.classList.remove('show'), 1200);
+  }
+  // Gold flash — skipped under reduced motion (the banner still announces).
+  if (flashEl && !reducedMotionOn()) {
+    flashEl.classList.remove('show');
+    void flashEl.offsetWidth;
+    flashEl.classList.add('show');
+    if (flashTimer) clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => flashEl.classList.remove('show'), 500);
+  }
+  // Brief slow-mo via the existing HitStop (renderer.triggerHitStop);
+  // HitStop itself no-ops under reduced motion. No new time-scale system.
+  try {
+    const r = window.gameApp && window.gameApp.renderer;
+    if (r && typeof r.triggerHitStop === 'function') r.triggerHitStop(130);
+  } catch (e) { /* celebration must never break the modal */ }
+}
+
 let stylesInjected = false;
 function injectStyles() {
   if (stylesInjected || typeof document === 'undefined') return;
@@ -69,6 +136,32 @@ function injectStyles() {
   .cov-node-btn:hover:not(:disabled){background:rgba(212,175,55,.22)}
   .cov-node-btn:disabled{opacity:.35;cursor:not-allowed;border-color:${T.parchmentDim};color:${T.parchmentDim}}
   .cov-death-timer{margin-top:14px;font-family:${T.fontDisplay};color:${T.bloodHi};font-size:17px;letter-spacing:2px}
+  /* Step 4 game feel: 200ms panel entrances (re-run on every show, since
+     .hidden toggles display), staggered card rise, visible press states.
+     Animations are motion-gated; the press brightness stays under reduced
+     motion (state change, not motion). */
+  @keyframes cov-panel-in{from{opacity:0;transform:translateY(6px) scale(.985)}to{opacity:1;transform:translateY(0) scale(1)}}
+  @keyframes cov-card-in{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+  @media (prefers-reduced-motion: no-preference) {
+    .cov-levelup-overlay:not(.hidden), .cov-tree-overlay:not(.hidden){animation:cov-panel-in .2s ease-out}
+    .cov-choice-card{animation:cov-card-in .22s ease-out backwards}
+    .cov-choice-card:nth-child(2){animation-delay:.06s}
+    .cov-choice-card:nth-child(3){animation-delay:.12s}
+  }
+  .cov-choice-card:active{transform:translateY(-2px) scale(.97);filter:brightness(1.3)}
+  .cov-node-btn:active:not(:disabled){transform:scale(.96);filter:brightness(1.3)}
+  .cov-tree-close:active{transform:scale(.95);filter:brightness(1.3)}
+  /* Step 4 level-up celebration: slam banner + gold flash (JS-toggled
+     .show; pointer-events none so they can never trap input). */
+  #cov-levelup-slam{position:fixed;left:50%;top:15%;transform:translate(-50%,0);z-index:9100;pointer-events:none;
+    font-family:${T.fontDisplay};color:${T.goldHi};font-size:clamp(38px,9vw,72px);font-weight:800;letter-spacing:6px;
+    text-shadow:0 0 24px rgba(255,215,0,.8),0 4px 12px #000;display:none;text-align:center;white-space:nowrap}
+  #cov-levelup-slam.show{display:block;animation:cov-slam-in 1.15s cubic-bezier(.2,1.4,.4,1) forwards}
+  @keyframes cov-slam-in{0%{opacity:0;transform:translate(-50%,0) scale(.6)}18%{opacity:1;transform:translate(-50%,0) scale(1.06)}28%{transform:translate(-50%,0) scale(1)}75%{opacity:1}100%{opacity:0;transform:translate(-50%,-10px) scale(1)}}
+  #cov-levelup-flash{position:fixed;inset:0;z-index:9050;pointer-events:none;display:none;
+    background:radial-gradient(ellipse at center,rgba(255,215,0,.55),rgba(255,170,0,.18) 45%,transparent 75%)}
+  #cov-levelup-flash.show{display:block;animation:cov-flash-out .45s ease-out forwards}
+  @keyframes cov-flash-out{from{opacity:1}to{opacity:0}}
   `;
   const el = document.createElement('style');
   el.id = 'cov-levelup-styles';
@@ -122,6 +215,7 @@ export function initLevelUpModal({ onPick } = {}) {
           `<div class="cov-choice-rank">RANK ${c.rank} / ${c.maxRanks} &nbsp;<span aria-hidden="true">${pips}</span></div>` +
           `<span class="cov-choice-pick">CHOOSE</span>`;
         card.addEventListener('click', () => {
+          playUiClick();
           api.hide();
           if (typeof onPick === 'function') onPick(c.id);
         });
@@ -129,6 +223,9 @@ export function initLevelUpModal({ onPick } = {}) {
       }
       overlay.classList.remove('hidden');
       api.isOpen = true;
+      // Step 4: unmissable celebration — slam banner + gold flash + brief
+      // HitStop slow-mo. Sound + gold burst already fired from main.js.
+      celebrateLevelUp(level);
       const first = row.querySelector('.cov-choice-card');
       if (first) first.focus();
     },
@@ -195,6 +292,7 @@ export function initSkillTreePanel({ onSpend } = {}) {
           btn.type = 'button';
           btn.disabled = !canAfford;
           btn.addEventListener('click', () => {
+            playUiClick();
             if (typeof onSpend === 'function') onSpend(n.id);
           });
           node.append(btn);
@@ -206,7 +304,7 @@ export function initSkillTreePanel({ onSpend } = {}) {
     }
   };
 
-  close.addEventListener('click', () => api.hide());
+  close.addEventListener('click', () => { playUiClick(); api.hide(); });
   window.addEventListener('keydown', (e) => {
     if ((e.key === 't' || e.key === 'T') && !e.ctrlKey && !e.metaKey) {
       const tag = e.target && e.target.tagName;

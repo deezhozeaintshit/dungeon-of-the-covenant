@@ -31,9 +31,12 @@ export class GameRenderer {
     this.updateCameraPositionImmediate();
 
     // 3. WebGL Renderer (PBR & Shadows)
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    // Step 2: antialias:false — the composer owns AA (MSAA render target on
+    // High/Ultra only). MSAA on the default framebuffer + 4x-MSAA HalfFloat
+    // composer target was double anti-aliasing, the #1 fill-rate cost.
+    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
     this.renderer.setSize(this.width, this.height);
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setPixelRatio(1); // real ratio applied by _applyQuality() below
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -54,12 +57,21 @@ export class GameRenderer {
     this._shakeOut = { ox: 0, oy: 0, oz: 0, roll: 0, pitch: 0, yaw: 0 };
     this._desiredCamPos = new THREE.Vector3();
 
-    // 6b. Post-processing: bloom composer + quality tiers (off/low/high/auto)
-    this.qualityMode = 'auto';       // user setting: 'auto' | 'off' | 'low' | 'high'
-    this.qualityEffective = 'high';  // resolved tier actually in use
+    // 6b. Post-processing: bloom composer + four-tier quality system
+    // (Low / Medium / High / Ultra + Auto). See QUALITY_TIERS below.
+    // Auto-detect runs on first launch; the choice persists in localStorage.
+    this._isPhone = _detectIsPhone();
+    const savedMode = _loadSavedQualityMode();
+    this.qualityMode = savedMode;                    // 'auto' | 'low' | 'medium' | 'high' | 'ultra'
+    this.qualityEffective = savedMode === 'auto' ? detectDeviceTier() : savedMode;
     this.userBloom = 0.8;            // from the settings slider (0..1)
+    this.particleDensity = 1.0;      // tier multiplier; read by VFX (see getParticleDensity)
+    this._shadowOverride = _loadSavedShadowQuality(); // null = follow tier, else 'low'|'medium'|'high'|'off'
     this._autoTuneTimer = 0;
-    this._autoTuneCooldown = 0;
+    this._goodTime = 0;              // sustained >55fps time (resolution/tier recovery)
+    this._resScaleIdx = 0;           // index into RES_SCALE_STEPS
+    this._composerKey = '';
+    this._shadowsEnabled = true;
     this._setupPostProcessing();
     this._applyQuality();
 
@@ -221,19 +233,19 @@ export class GameRenderer {
     const ambientLight = new THREE.AmbientLight(0x4d3f72, 1.75);
     this.scene.add(ambientLight);
 
-    const dirLight = new THREE.DirectionalLight(0xffe8cc, 2.3);
-    dirLight.position.set(18, 42, 30);
-    dirLight.castShadow = true;
-    dirLight.shadow.mapSize.width = 1024;
-    dirLight.shadow.mapSize.height = 1024;
-    dirLight.shadow.camera.near = 1;
-    dirLight.shadow.camera.far = 140;
+    this.dirLight = new THREE.DirectionalLight(0xffe8cc, 2.3);
+    this.dirLight.position.set(18, 42, 30);
+    this.dirLight.castShadow = true;
+    this.dirLight.shadow.mapSize.width = 1024;
+    this.dirLight.shadow.mapSize.height = 1024;
+    this.dirLight.shadow.camera.near = 1;
+    this.dirLight.shadow.camera.far = 140;
     const d = 55;
-    dirLight.shadow.camera.left = -d;
-    dirLight.shadow.camera.right = d;
-    dirLight.shadow.camera.top = d;
-    dirLight.shadow.camera.bottom = -d;
-    this.scene.add(dirLight);
+    this.dirLight.shadow.camera.left = -d;
+    this.dirLight.shadow.camera.right = d;
+    this.dirLight.shadow.camera.top = d;
+    this.dirLight.shadow.camera.bottom = -d;
+    this.scene.add(this.dirLight);
 
     // Personal Hero Torch Light (Follows player everywhere)
     this.heroLight = new THREE.PointLight(0xffdd99, 4.2, 26, 1.1);
@@ -282,6 +294,7 @@ export class GameRenderer {
     });
 
     this.emberParticles = new THREE.Points(geometry, material);
+    this._emberCount = particleCount;
     this.scene.add(this.emberParticles);
   }
 
@@ -305,23 +318,82 @@ export class GameRenderer {
   // ------------------------------------------------------------------
   // Post-processing (UnrealBloomPass) with quality tiers + auto-degrade
   // ------------------------------------------------------------------
+  // Builds (or rebuilds) the composer for the effective tier. The render
+  // target's MSAA sample count and float type are fixed at creation, so a
+  // tier change that alters them needs a fresh composer; passes are reused.
   _setupPostProcessing() {
-    const pr = this.renderer.getPixelRatio();
-    // MSAA render target (WebGL2): keeps edges clean while compositing.
-    const rt = new THREE.WebGLRenderTarget(
-      Math.floor(this.width * pr), Math.floor(this.height * pr),
-      { type: THREE.HalfFloatType, samples: 4 }
-    );
-    this.composer = new EffectComposer(this.renderer, rt);
-    this.composer.addPass(new RenderPass(this.scene, this.camera));
+    this.renderPass = new RenderPass(this.scene, this.camera);
     this.bloomPass = new UnrealBloomPass(
       new THREE.Vector2(this.width, this.height),
       this.userBloom, // strength
       0.55,           // radius
       0.82            // threshold
     );
+    this.outputPass = new OutputPass();
+    this._rebuildComposer();
+  }
+
+  _rebuildComposer() {
+    const tier = QUALITY_TIERS[this.qualityEffective];
+    const pr = this._currentPixelRatio();
+    const rt = new THREE.WebGLRenderTarget(
+      Math.max(1, Math.floor(this.width * pr)), Math.max(1, Math.floor(this.height * pr)),
+      {
+        // Double-AA kill: MSAA lives ONLY in the composer target, and only
+        // on High (2x) / Ultra (4x). Low/Medium resolve with 0 samples.
+        // UnsignedByteType on Low/Medium halves bandwidth vs HalfFloat.
+        type: tier.composerHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
+        samples: tier.composerSamples,
+      }
+    );
+    if (this.composer) {
+      try { this.composer.dispose(); } catch (e) { /* already disposed */ }
+    }
+    this.composer = new EffectComposer(this.renderer, rt);
+    this.composer.addPass(this.renderPass);
     this.composer.addPass(this.bloomPass);
-    this.composer.addPass(new OutputPass());
+    this.composer.addPass(this.outputPass);
+    this._composerKey = `${tier.composerSamples}:${tier.composerHalfFloat ? 'half' : 'byte'}`;
+    this._sizeComposer();
+  }
+
+  // composer.setSize() + bloom half-resolution on Low/Medium. UnrealBloomPass
+  // already halves internally in setSize(), so feeding it half dimensions
+  // quarters the bright/blur targets vs full-res bloom.
+  _sizeComposer() {
+    if (!this.composer) return;
+    this.composer.setSize(this.width, this.height);
+    const tier = QUALITY_TIERS[this.qualityEffective];
+    if (tier.bloomHalfRes && this.bloomPass) {
+      const effW = Math.floor(this.width * this._currentPixelRatio());
+      const effH = Math.floor(this.height * this._currentPixelRatio());
+      this.bloomPass.setSize(Math.max(1, Math.floor(effW / 2)), Math.max(1, Math.floor(effH / 2)));
+    }
+  }
+
+  // Tier pixel-ratio cap, before dynamic resolution scaling. Ultra is
+  // min(DPR, 2) on desktop but never 2 on phones (1.5 max).
+  _tierPixelRatio() {
+    const tier = QUALITY_TIERS[this.qualityEffective];
+    let cap = tier.pixelRatioCap;
+    if (this._isPhone) cap = Math.min(cap, 1.5);
+    return Math.min(window.devicePixelRatio || 1, cap);
+  }
+
+  // Effective render resolution: tier cap x dynamic-resolution step.
+  _currentPixelRatio() {
+    return this._tierPixelRatio() * RES_SCALE_STEPS[this._resScaleIdx];
+  }
+
+  // Applies only the resolution (renderer + composer pixel ratio). Used by
+  // the dynamic-resolution scaler without re-applying the whole tier.
+  _applyResolution() {
+    const pr = this._currentPixelRatio();
+    this.renderer.setPixelRatio(pr);
+    if (this.composer) {
+      this.composer.setPixelRatio(pr);
+      this._sizeComposer(); // setPixelRatio resets bloom size; re-apply half-res
+    }
   }
 
   // The settings slider calls this (previously missing -> runtime crash).
@@ -330,53 +402,165 @@ export class GameRenderer {
     this._applyQuality();
   }
 
-  // mode: 'auto' | 'off' | 'low' | 'high'
+  // mode: 'auto' | 'low' | 'medium' | 'high' | 'ultra'
+  // ('off' is accepted as a legacy value from the old scheme and maps to Low.)
   setQuality(mode) {
-    if (!['auto', 'off', 'low', 'high'].includes(mode)) return;
+    if (mode === 'off') mode = 'low';
+    if (!['auto', 'low', 'medium', 'high', 'ultra'].includes(mode)) return;
     this.qualityMode = mode;
-    if (mode !== 'auto') {
-      this.qualityEffective = mode;
-      this._applyQuality();
-    } else {
-      this.qualityEffective = 'high';
-      this._autoTuneCooldown = 0;
-      this._applyQuality();
+    try { localStorage.setItem(QUALITY_MODE_KEY, mode); } catch (e) { /* private mode */ }
+    this.qualityEffective = mode === 'auto' ? detectDeviceTier() : mode;
+    this._resScaleIdx = 0;
+    this._goodTime = 0;
+    this._autoTuneTimer = 0;
+    this._applyQuality();
+  }
+
+  // Particle-density multiplier for the effective tier (0.35 / 0.7 / 1.0).
+  // The settings panel maps this onto feelFX.setParticleBudget(); the ember
+  // field is scaled directly in _applyQuality().
+  getParticleDensity() {
+    return QUALITY_TIERS[this.qualityEffective].particleDensity;
+  }
+
+  // Current shadow setting as the settings-panel select value:
+  // 'off' when shadows are disabled, else 'low' (512) / 'medium' (1024) /
+  // 'high' (2048) by live map size.
+  getShadowQuality() {
+    if (!this._shadowsEnabled || !this.dirLight || !this.dirLight.castShadow) return 'off';
+    const size = this.dirLight.shadow.mapSize.width;
+    if (size <= 512) return 'low';
+    if (size <= 1024) return 'medium';
+    return 'high';
+  }
+
+  // Shadow Quality select: 'low' = 512, 'medium' = 1024, 'high' = 2048,
+  // 'off' = shadows disabled. Applies live; the choice overrides the tier
+  // default until Reset (which clears the override) or a tier change that
+  // re-applies the tier default only when no override exists.
+  setShadowQuality(level) {
+    if (!['low', 'medium', 'high', 'off'].includes(level)) return;
+    this._shadowOverride = level;
+    try { localStorage.setItem(SHADOW_QUALITY_KEY, level); } catch (e) { /* private mode */ }
+    this._applyShadows();
+  }
+
+  clearShadowOverride() {
+    this._shadowOverride = null;
+    try { localStorage.removeItem(SHADOW_QUALITY_KEY); } catch (e) { /* private mode */ }
+  }
+
+  _applyShadows() {
+    if (!this.dirLight) return;
+    const tier = QUALITY_TIERS[this.qualityEffective];
+    const overrideSize = this._shadowOverride === 'low' ? 512
+      : this._shadowOverride === 'medium' ? 1024
+      : this._shadowOverride === 'high' ? 2048 : null;
+    const shadowsOn = tier.shadows && this._shadowOverride !== 'off';
+    const size = overrideSize || tier.shadowMapSize;
+
+    // Toggling renderer.shadowMap.enabled needs a material recompile.
+    if (this.renderer.shadowMap.enabled !== shadowsOn) {
+      this.renderer.shadowMap.enabled = shadowsOn;
+      this.scene.traverse((obj) => {
+        if (obj.material) {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          mats.forEach((m) => { m.needsUpdate = true; });
+        }
+      });
+    }
+    this._shadowsEnabled = shadowsOn;
+    this.dirLight.castShadow = shadowsOn;
+    if (shadowsOn && (this.dirLight.shadow.mapSize.width !== size || this.dirLight.shadow.mapSize.height !== size)) {
+      // Dispose the old shadow map before resizing, or the GPU texture leaks.
+      if (this.dirLight.shadow.map) {
+        this.dirLight.shadow.map.dispose();
+        this.dirLight.shadow.map = null;
+      }
+      this.dirLight.shadow.mapSize.set(size, size);
+      this.dirLight.shadow.camera.updateProjectionMatrix();
+      this.dirLight.shadow.needsUpdate = true;
     }
   }
 
   _applyQuality() {
-    const q = this.qualityEffective;
-    if (q === 'off') {
-      this.renderer.setPixelRatio(1);
-      // composer unused; nothing else to touch
-    } else {
-      const pr = q === 'high' ? Math.min(window.devicePixelRatio, 2) : 1;
-      this.renderer.setPixelRatio(pr);
-      this.composer.setPixelRatio(pr);
-      this.composer.setSize(this.width, this.height);
-      this.bloomPass.strength = q === 'high' ? this.userBloom : this.userBloom * 0.55;
-      this.bloomPass.threshold = q === 'high' ? 0.82 : 0.88;
-      this.bloomPass.radius = 0.55;
+    const tier = QUALITY_TIERS[this.qualityEffective];
+    this.particleDensity = tier.particleDensity;
+
+    // Composer target (samples / float type) is fixed at creation.
+    const key = `${tier.composerSamples}:${tier.composerHalfFloat ? 'half' : 'byte'}`;
+    if (this.composer && key !== this._composerKey) this._rebuildComposer();
+    this._applyResolution();
+
+    // Bloom: Low has post-processing off entirely (strength 0 + direct
+    // render path); Medium runs at 55% strength, half-res; High/Ultra full.
+    this.bloomPass.strength = this.userBloom * tier.bloomStrength;
+    this.bloomPass.threshold = this.qualityEffective === 'medium' ? 0.88 : 0.82;
+    this.bloomPass.radius = 0.55;
+
+    // Shadows: tier default unless the user overrode via the Shadow select.
+    this._applyShadows();
+
+    // Fog density + draw distance per tier. NOTE: Atmosphere.applyMood()
+    // replaces scene.fog wholesale on biome change, so a mood switch resets
+    // density to the template value until the next _applyQuality() call.
+    if (this.scene.fog) this.scene.fog.density = tier.fogDensity;
+    if (this.camera.far !== tier.drawDistance) {
+      this.camera.far = tier.drawDistance;
+      this.camera.updateProjectionMatrix();
+    }
+
+    // Ember field density follows the tier multiplier.
+    if (this.emberParticles) {
+      const alive = Math.max(1, Math.floor((this._emberCount || 240) * tier.particleDensity));
+      this.emberParticles.geometry.setDrawRange(0, alive);
     }
   }
 
   // Called every frame from the main loop with PerformanceMonitor's rolling
-  // average. In 'auto' mode this steps the tier down quickly when fps tanks
-  // and steps it back up only after sustained good frames.
+  // average. Dynamic resolution scaling runs in EVERY mode (fixed tiers keep
+  // their caps but still scale render resolution within the tier); tier
+  // stepping happens only in 'auto'. Resolution degrades in steps
+  // 1.0 -> 0.85 -> 0.7 -> 0.55 on sustained bad frames (<27fps over a 2s
+  // window) and recovers upward only after 8s of sustained good frames
+  // (>55fps). In auto mode, once resolution is at its floor and frames are
+  // still bad, the tier steps down and resolution resets to 1.0.
   autoTuneQuality(avgFps, dt) {
-    if (this.qualityMode !== 'auto') return;
     this._autoTuneTimer += dt;
-    this._autoTuneCooldown = Math.max(0, this._autoTuneCooldown - dt);
+    if (avgFps > 55) this._goodTime += dt;
+    else this._goodTime = 0;
     if (this._autoTuneTimer < 2.0) return;
     this._autoTuneTimer = 0;
-    const next = nextQualityTier(this.qualityEffective, avgFps);
-    if (next !== this.qualityEffective) {
-      // Step-ups need a calm period so the tier doesn't oscillate.
-      const steppingUp = ['off', 'low', 'high'].indexOf(next) > ['off', 'low', 'high'].indexOf(this.qualityEffective);
-      if (steppingUp && this._autoTuneCooldown > 0) return;
-      this.qualityEffective = next;
-      this._autoTuneCooldown = steppingUp ? 8 : 0;
-      this._applyQuality();
+
+    const bad = avgFps < 27;
+    const good = this._goodTime >= 8;
+    if (bad) {
+      this._goodTime = 0;
+      if (this._resScaleIdx < RES_SCALE_STEPS.length - 1) {
+        this._resScaleIdx++;
+        this._applyResolution();
+      } else if (this.qualityMode === 'auto') {
+        const next = nextQualityTier(this.qualityEffective, avgFps);
+        if (next !== this.qualityEffective) {
+          this.qualityEffective = next;
+          this._resScaleIdx = 0;
+          this._applyQuality();
+        }
+      }
+      return;
+    }
+    if (good) {
+      this._goodTime = 0;
+      if (this._resScaleIdx > 0) {
+        this._resScaleIdx--;
+        this._applyResolution();
+      } else if (this.qualityMode === 'auto') {
+        const next = nextQualityTier(this.qualityEffective, avgFps);
+        if (next !== this.qualityEffective) {
+          this.qualityEffective = next;
+          this._applyQuality();
+        }
+      }
     }
   }
 
@@ -467,8 +651,8 @@ export class GameRenderer {
       this.camera.rotation.y += s.yaw;
     }
 
-    // 5. Render: bloom composer, or direct when quality is off.
-    if (this.qualityEffective === 'off') {
+    // 5. Render: bloom composer, or direct when the tier has post off (Low).
+    if (!QUALITY_TIERS[this.qualityEffective].post) {
       this.renderer.render(this.scene, this.camera);
     } else {
       this.composer.render();
@@ -481,13 +665,98 @@ export class GameRenderer {
     this.camera.aspect = this.width / this.height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(this.width, this.height);
-    if (this.composer) this.composer.setSize(this.width, this.height);
+    if (this.composer) this._sizeComposer();
   }
+}
+
+// ------------------------------------------------------------------
+// Four-tier quality system (Step 2). Each tier controls pixel-ratio cap,
+// shadows (on/off + map size), MSAA on the composer target, composer float
+// type, post-processing on/off, bloom resolution/strength, particle
+// density, fog density and draw distance (camera.far).
+// ------------------------------------------------------------------
+export const QUALITY_MODE_KEY = 'dotc_quality_mode';
+export const SHADOW_QUALITY_KEY = 'dotc_shadow_quality';
+
+export const QUALITY_TIERS = {
+  low: {
+    pixelRatioCap: 1.0, shadows: false, shadowMapSize: 512,
+    antialias: false, post: false, particleDensity: 0.35,
+    fogDensity: 0.0030, drawDistance: 200,
+    bloomStrength: 0, bloomHalfRes: false,
+    composerSamples: 0, composerHalfFloat: false,
+  },
+  medium: {
+    pixelRatioCap: 1.25, shadows: true, shadowMapSize: 512,
+    antialias: false, post: true, particleDensity: 0.7,
+    fogDensity: 0.0026, drawDistance: 260,
+    bloomStrength: 0.55, bloomHalfRes: true,
+    composerSamples: 0, composerHalfFloat: false,
+  },
+  high: {
+    pixelRatioCap: 1.5, shadows: true, shadowMapSize: 1024,
+    antialias: false, post: true, particleDensity: 1.0,
+    fogDensity: 0.0022, drawDistance: 350,
+    bloomStrength: 1.0, bloomHalfRes: false,
+    composerSamples: 2, composerHalfFloat: true,
+  },
+  ultra: {
+    pixelRatioCap: 2.0, shadows: true, shadowMapSize: 2048,
+    antialias: false, post: true, particleDensity: 1.0,
+    fogDensity: 0.0022, drawDistance: 350,
+    bloomStrength: 1.0, bloomHalfRes: false,
+    composerSamples: 4, composerHalfFloat: true,
+  },
+};
+
+// Dynamic-resolution steps applied on top of the tier pixel ratio
+// (1.0 -> 0.85 -> 0.7 -> 0.55). Runs in Auto AND in fixed tiers.
+export const RES_SCALE_STEPS = [1.0, 0.85, 0.7, 0.55];
+
+function _detectIsPhone() {
+  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+  const mobileUA = /Mobi|Android|iPhone|iPad|iPod/i.test(ua);
+  const smallScreen = typeof window !== 'undefined'
+    && Math.min(window.screen.width, window.screen.height) < 820;
+  return mobileUA || ((typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0) && smallScreen);
+}
+
+// Auto-detect the sensible default tier on first launch: phones default to
+// Medium, low-end devices (few cores, little RAM, small screen) to Low.
+export function detectDeviceTier() {
+  const cores = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+  const memGB = (typeof navigator !== 'undefined' && navigator.deviceMemory) || 4;
+  const smallScreen = typeof window !== 'undefined'
+    && Math.min(window.screen.width, window.screen.height) < 820;
+  if (_detectIsPhone()) {
+    if (cores <= 4 || memGB <= 4 || smallScreen) return 'low';
+    return 'medium';
+  }
+  if (cores <= 2 || memGB <= 2) return 'low';
+  if (cores <= 4 || memGB <= 4) return 'medium';
+  return 'high';
+}
+
+function _loadSavedQualityMode() {
+  try {
+    const saved = localStorage.getItem(QUALITY_MODE_KEY);
+    if (saved === 'off') return 'low'; // legacy value from the old scheme
+    if (['auto', 'low', 'medium', 'high', 'ultra'].includes(saved)) return saved;
+  } catch (e) { /* private mode / no storage */ }
+  return 'auto';
+}
+
+function _loadSavedShadowQuality() {
+  try {
+    const saved = localStorage.getItem(SHADOW_QUALITY_KEY);
+    if (['low', 'medium', 'high', 'off'].includes(saved)) return saved;
+  } catch (e) { /* private mode / no storage */ }
+  return null; // null = follow the tier default
 }
 
 // Pure auto-degrade decision: exported for headless testing.
 export function nextQualityTier(current, avgFps) {
-  const order = ['off', 'low', 'high'];
+  const order = ['low', 'medium', 'high', 'ultra'];
   const idx = order.indexOf(current);
   if (avgFps < 27 && idx > 0) return order[idx - 1];        // degrade fast
   if (avgFps > 55 && idx < order.length - 1) return order[idx + 1]; // recover slowly

@@ -59,6 +59,45 @@ export const HERO_STATE_PREFIX_OVERRIDES = {
   juggernaut: { idle: 'hero_juggernaut', jump: 'hero_juggernaut' }
 };
 
+// Shipped FBX manifest (Step 3 AAA visuals, 2026-11-27) — the ONLY Mixamo
+// files on disk (client/assets/models/). The loader used to probe every
+// <prefix>_<state>[_mixamo].fbx combination and log ~66 console 404s on
+// every dungeon entry (AUDIT.md §5.4). loadState() now only requests names
+// in this set and falls back to the generic hero_<state>.fbx clip when the
+// class-specific file is absent — no probe, no 404, no warning.
+//   When the user drops new Mixamo files in, register them with
+//   setShippedFbxFiles([...names]) (or extend this list) instead of
+//   letting the loader guess — guessing is what spammed the console.
+//   Note: hero_death_alt_swordshield.fbx and hero_idle_alt03.fbx ship on
+//   disk but no state maps to them yet (no clip ever requests them).
+export const SHIPPED_FBX_FILES = [
+  'hero_attack.fbx', 'hero_cast.fbx', 'hero_death.fbx',
+  'hero_death_alt_swordshield.fbx', 'hero_hit.fbx', 'hero_idle.fbx',
+  'hero_idle_alt03.fbx', 'hero_juggernaut_idle.fbx',
+  'hero_juggernaut_jump.fbx', 'hero_jump.fbx', 'hero_mage_cast.fbx',
+  'hero_rogue_attack.fbx', 'hero_run.fbx', 'hero_walk.fbx'
+];
+const _shippedFbx = new Set(SHIPPED_FBX_FILES);
+
+// Replace the known-shipped set (e.g. after the user drops new Mixamo files
+// into client/assets/models/). Names may be bare filenames or full URLs.
+export function setShippedFbxFiles(files) {
+  if (!Array.isArray(files)) return;
+  _shippedFbx.clear();
+  for (const f of files) _shippedFbx.add(String(f).split('/').pop());
+}
+
+export function isShippedFbxFile(url) {
+  return _shippedFbx.has(String(url).split('/').pop());
+}
+
+// Dedupe: several heroes share one class (local + remote + AI bots all load
+// the same generic set), so the same FBX URL was fetched twice — once 200,
+// once ERR_ABORTED. One in-flight/resolved promise per URL, shared by all
+// clip sets. The resolved clip is shared read-only; retargetClip() clones
+// its tracks per target, so sharing is safe.
+const _clipCache = new Map(); // url -> Promise<AnimationClip|null>
+
 const _config = {
   basePath: 'assets/models/',   // relative to client/ (served root)
   fileVariants: [
@@ -308,15 +347,24 @@ export class MixamoClipSet {
     return variants.map((fn) => base + fn(prefix, state));
   }
 
+  // Resolves to null (never throws) so loadState() can fall through to the
+  // next candidate. Results are cached per URL (see _clipCache above).
   async _tryLoad(url) {
-    if (!this._loader) this._loader = new FBXLoader();
-    const group = await this._loader.loadAsync(url);
-    // Mixamo FBX: clips live in group.animations.
-    if (group && group.animations && group.animations.length) {
-      // Longest clip is usually the motion (short ones can be bind poses).
-      return group.animations.reduce((a, b) => (a.duration >= b.duration ? a : b));
+    let p = _clipCache.get(url);
+    if (!p) {
+      if (!this._loader) this._loader = new FBXLoader();
+      const loader = this._loader;
+      p = loader.loadAsync(url).then((group) => {
+        // Mixamo FBX: clips live in group.animations.
+        if (group && group.animations && group.animations.length) {
+          // Longest clip is usually the motion (short ones can be bind poses).
+          return group.animations.reduce((a, b) => (a.duration >= b.duration ? a : b));
+        }
+        return null;
+      }).catch(() => null); // 404 / parse error -> fall through, never throw
+      _clipCache.set(url, p);
     }
-    return null;
+    return p;
   }
 
   // Prefix resolution order for a state:
@@ -334,16 +382,33 @@ export class MixamoClipSet {
     }
     for (const pre of prefixes) {
       for (const url of this.candidateUrlsFor(pre, state)) {
-        try {
-          const clip = await this._tryLoad(url);
-          if (clip) {
-            clip.name = `${pre}_${state}`;
-            const final = this.target ? (retargetClip(clip, this.target, this.opts) || clip) : clip;
-            this.clips.set(state, final);
-            return final;
+        // Step 3: never probe a file that is not on disk — every guessed
+        // URL used to 404 in the console (~66 per dungeon entry). Only
+        // shipped names are requested; anything else falls through to the
+        // generic clip set (or stays procedural when nothing ships).
+        if (!isShippedFbxFile(url)) continue;
+        const clip = await this._tryLoad(url);
+        if (clip) {
+          clip.name = `${pre}_${state}`;
+          // A retarget failure must never kill the whole set load (the old
+          // code had this inside the per-URL try/catch) — fall back to the
+          // raw clip, which the animator can still play.
+          let final = clip;
+          if (this.target) {
+            try { final = retargetClip(clip, this.target, this.opts) || clip; } catch (e) { final = clip; }
           }
-        } catch (e) {
-          // 404 / parse error -> try next variant, then next prefix.
+          // Step 3: three r160 AnimationClip carries NO isAnimationClip flag
+          // (verified: new THREE.AnimationClip(...).isAnimationClip ===
+          // undefined), and AnimationStates.setClips() gates on it — so
+          // every real Mixamo clip was silently dropped and heroes always
+          // ran procedural fallback, even with 8 clips loaded + retargeted.
+          // Stamp the marker here so the animator accepts the clips.
+          // (The one-line animator-side fix is `clip instanceof
+          // THREE.AnimationClip` in setClips(); this stamp is the no-touch
+          // equivalent from the clip producer's side.)
+          final.isAnimationClip = true;
+          this.clips.set(state, final);
+          return final;
         }
       }
     }

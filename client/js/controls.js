@@ -15,9 +15,35 @@ export class GameControls {
 
     this.cooldowns = { skill1: 0, skill2: 0, skill3: 0, attack: 0 };
 
+    this.injectPhoneFixes();
     this.initJoystick();
     this.initButtons();
     this.initKeyboard();
+  }
+
+  // Step 4 (phone-first): the touch sizes live in style.css, which this
+  // workstream does not own — enforce the 56px minimum touch target and
+  // undo the phone media-query shrink here so the live sizes are right.
+  // Before: .abilities-zone scale(0.86) on <=480px shrank 60px skill
+  // buttons to 51.6px and the 52px ping button to 44.7px.
+  injectPhoneFixes() {
+    if (typeof document === 'undefined') return;
+    if (document.getElementById('dotc-step4-touch')) return;
+    const style = document.createElement('style');
+    style.id = 'dotc-step4-touch';
+    style.textContent = [
+      '/* Step 4: 56px minimum touch targets, no scale-shrink on phones */',
+      '.action-btn{min-width:56px!important;min-height:56px!important}',
+      '#btn-open-ping{width:56px!important;height:56px!important}',
+      '.action-btn.touch-press{transform:scale(.9);filter:brightness(1.25)}',
+      '@media (max-width:480px){',
+      '  .abilities-zone{transform:none!important;bottom:calc(84px + var(--safe-b))!important}',
+      '}',
+      '@media (max-height:500px) and (orientation:landscape){',
+      '  .abilities-zone{transform:none!important}',
+      '}',
+    ].join('\n');
+    document.head.appendChild(style);
   }
 
   setTarget(targetEnemy) {
@@ -71,6 +97,11 @@ export class GameControls {
     base.style.top = 'auto';
     base.style.bottom = '25px';
 
+    // Step 4: 3px dead zone (was 6px) with rescaled magnitude so full
+    // deflection is still reached exactly at the stick edge — no dead
+    // band at the rim, no jump just outside the dead zone.
+    const STICK_DEAD_ZONE = 3;
+
     const updateStick = (clientX, clientY) => {
       const dx = clientX - this.joyOrigin.x;
       const dy = clientY - this.joyOrigin.y;
@@ -80,12 +111,16 @@ export class GameControls {
       const clampedDist = Math.min(dist, this.maxRadius);
       const knobX = Math.cos(angle) * clampedDist;
       const knobY = Math.sin(angle) * clampedDist;
-      knob.style.transform = `translate(${knobX}px, ${knobY}px)`;
+      // Keep the knob's own -50% centering: the CSS translate(-50%,-50%)
+      // is overwritten by this inline transform, so re-apply it here.
+      // (Before: the knob sat 27px down-right of the stick centre.)
+      knob.style.transform = `translate(${knobX}px, ${knobY}px) translate(-50%, -50%)`;
 
-      if (dist > 6) {
+      if (dist > STICK_DEAD_ZONE) {
+        const mag = Math.min(1, (dist - STICK_DEAD_ZONE) / (this.maxRadius - STICK_DEAD_ZONE));
         this.rawStick = {
-          x: knobX / this.maxRadius,
-          z: knobY / this.maxRadius
+          x: Math.cos(angle) * mag,
+          z: Math.sin(angle) * mag
         };
       } else {
         this.rawStick = { x: 0, z: 0 };
@@ -98,7 +133,7 @@ export class GameControls {
       base.style.left = '95px';
       base.style.top = 'auto';
       base.style.bottom = '25px';
-      knob.style.transform = `translate(0px, 0px)`;
+      knob.style.transform = `translate(-50%, -50%)`;
       this.rawStick = { x: 0, z: 0 };
       this.moveVector.x = 0;
       this.moveVector.z = 0;
@@ -107,6 +142,10 @@ export class GameControls {
     // TOUCH EVENTS
     zone.addEventListener('touchstart', (e) => {
       e.preventDefault();
+      // Step 4: a second finger landing in the zone while steering must
+      // not steal the stick origin (and lifting it must not kill the
+      // stick while the first finger still steers).
+      if (this.joystickActive) return;
       const touch = e.changedTouches[0];
       this.touchId = touch.identifier;
       this.joystickActive = true;
@@ -116,7 +155,7 @@ export class GameControls {
       base.style.bottom = 'auto';
       base.style.left = `${touch.clientX - rect.left}px`;
       base.style.top = `${touch.clientY - rect.top}px`;
-      knob.style.transform = `translate(0px, 0px)`;
+      knob.style.transform = `translate(-50%, -50%)`;
     }, { passive: false });
 
     zone.addEventListener('touchmove', (e) => {
@@ -154,7 +193,7 @@ export class GameControls {
       base.style.bottom = 'auto';
       base.style.left = `${e.clientX - rect.left}px`;
       base.style.top = `${e.clientY - rect.top}px`;
-      knob.style.transform = `translate(0px, 0px)`;
+      knob.style.transform = `translate(-50%, -50%)`;
     });
 
     window.addEventListener('mousemove', (e) => {
@@ -175,9 +214,7 @@ export class GameControls {
       const btn = document.getElementById(id);
       if (!btn) return;
 
-      const trigger = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
+      const fire = () => {
         if (navigator.vibrate) navigator.vibrate(20);
         const aim = this.getAimData();
         if (this.callbacks.onAction) {
@@ -185,8 +222,63 @@ export class GameControls {
         }
       };
 
-      btn.addEventListener('touchstart', trigger, { passive: false });
-      btn.addEventListener('mousedown', trigger);
+      // Step 4 — no accidental taps: a touch fires ONLY on touchend, and
+      // only if the finger lifted within 12px of where it landed and is
+      // still over the button. A swipe that starts on a button (e.g. a
+      // camera-drag thumb landing on a skill) or slides across one no
+      // longer fires it. touchstart preventDefault still blocks the
+      // synthetic mouse event, so there is no double-fire.
+      // Mouse keeps the old immediate mousedown behaviour (no swipe
+      // ambiguity with a mouse press).
+      let pending = null; // { id, x, y }
+      btn.addEventListener('touchstart', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const t = e.changedTouches[0];
+        pending = { id: t.identifier, x: t.clientX, y: t.clientY };
+        btn.classList.add('touch-press');
+      }, { passive: false });
+      btn.addEventListener('touchmove', (e) => {
+        if (!pending) return;
+        for (const t of e.changedTouches) {
+          if (t.identifier === pending.id) {
+            if (Math.hypot(t.clientX - pending.x, t.clientY - pending.y) > 12) {
+              pending = null;
+              btn.classList.remove('touch-press');
+            }
+            break;
+          }
+        }
+      }, { passive: true });
+      const endTouch = (e) => {
+        if (!pending) return;
+        for (const t of e.changedTouches) {
+          if (t.identifier === pending.id) {
+            const r = btn.getBoundingClientRect();
+            const inside = t.clientX >= r.left && t.clientX <= r.right &&
+              t.clientY >= r.top && t.clientY <= r.bottom;
+            const moved = Math.hypot(t.clientX - pending.x, t.clientY - pending.y);
+            pending = null;
+            btn.classList.remove('touch-press');
+            if (inside && moved <= 12) {
+              e.preventDefault();
+              e.stopPropagation();
+              fire();
+            }
+            break;
+          }
+        }
+      };
+      btn.addEventListener('touchend', endTouch, { passive: false });
+      btn.addEventListener('touchcancel', () => {
+        pending = null;
+        btn.classList.remove('touch-press');
+      });
+      btn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        fire();
+      });
     };
 
     bindBtn('btn-attack', 'attack');
@@ -313,6 +405,47 @@ export class GameControls {
     });
   }
 
+  // [Step 5] Live keybind table — the single source of truth for the
+  // settings Controls tab. These are the bindings initKeyboard() and
+  // main.js's HUD shortcuts actually implement. NOTE the old static panel
+  // text was wrong in two places: it said Attack = Space (Space is Jump;
+  // attack is E / K) and Rotate Camera = Q / E (no keyboard binding exists
+  // for camera rotate — on-screen buttons / gamepad right stick only, and
+  // E is attack). War Horn likewise has no key — HUD button only.
+  getKeybinds() {
+    return [
+      { action: 'Move', keys: 'W A S D / Arrow keys', source: 'keyboard' },
+      { action: 'Jump', keys: 'Space / J', source: 'keyboard' },
+      { action: 'Attack', keys: 'E / K', source: 'keyboard' },
+      { action: 'Skill 1', keys: '1', source: 'keyboard' },
+      { action: 'Skill 2', keys: '2', source: 'keyboard' },
+      { action: 'Skill 3', keys: '3 / R', source: 'keyboard' },
+      { action: 'Dash', keys: 'Shift', source: 'keyboard' },
+      { action: 'Loot (vacuum)', keys: 'F', source: 'keyboard' },
+      { action: 'Inventory', keys: 'I', source: 'keyboard' },
+      { action: 'Clean HUD', keys: 'H', source: 'keyboard' },
+      { action: 'Minimap', keys: 'G', source: 'keyboard' },
+      { action: 'Audio on/off', keys: 'M', source: 'keyboard' },
+      { action: 'Close panels', keys: 'Esc', source: 'keyboard' },
+      { action: 'Rotate camera', keys: 'On-screen ◀ ▶ buttons / gamepad right stick', source: 'button' },
+      { action: 'War Horn', keys: 'HUD 📯 button', source: 'button' },
+    ];
+  }
+
+  // [Step 5] Live touch layout for the settings Controls tab: the touch
+  // preference (Auto/On/Off), whether touch controls are currently active,
+  // and where the touch controls live on screen.
+  getTouchLayout() {
+    const tc = (typeof window !== 'undefined' && window.gameApp && window.gameApp.touchControls) || null;
+    return {
+      preference: tc ? tc.preference : 'auto',
+      active: tc ? !!tc.active : false,
+      detected: tc ? !!tc.detected : false,
+      joystick: 'Floating joystick — bottom-left zone (appears where the thumb lands)',
+      buttons: 'Attack / Skills / Dash / Jump — bottom-right ability arc (56px targets)',
+    };
+  }
+
   setCameraYaw(yaw) {
     this.cameraYaw = yaw || 0;
   }
@@ -339,7 +472,7 @@ export class GameControls {
         padStickUsed = true;
         const knob = document.getElementById('joystick-knob');
         if (knob) {
-          knob.style.transform = `translate(${Math.round(lx * 42)}px, ${Math.round(ly * 42)}px)`;
+          knob.style.transform = `translate(${Math.round(lx * 42)}px, ${Math.round(ly * 42)}px) translate(-50%, -50%)`;
         }
       }
 

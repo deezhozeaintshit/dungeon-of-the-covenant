@@ -121,6 +121,28 @@ export class NetworkClient {
     this.send({ type: 'gear_unequip', slot });
   }
 
+  // Step 5 (loot depth): stash + salvage + crafting. Only itemIds / action
+  // names are sent — the server validates ownership and charges costs.
+  salvageItem(itemId) {
+    this.send({ type: 'gear_salvage', itemId });
+  }
+
+  stashStore(itemId) {
+    this.send({ type: 'stash_store', itemId });
+  }
+
+  stashRetrieve(itemId) {
+    this.send({ type: 'stash_retrieve', itemId });
+  }
+
+  stashSync() {
+    this.send({ type: 'stash_sync' });
+  }
+
+  craftAction(action) {
+    this.sendInput({ craftAction: action });
+  }
+
   handleMessage(msg) {
     if (this.callbacks[msg.type]) {
       try {

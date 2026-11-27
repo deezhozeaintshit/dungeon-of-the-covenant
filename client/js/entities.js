@@ -10,8 +10,121 @@ import { createAnimator } from './animation/AnimationStates.js';
 import { loadClipSet, HERO_STATE_PREFIX_OVERRIDES } from './animation/MixamoRig.js';
 // Phase 3 (workstream 6): cosmetic shop renderers (skins, weapon glows, emotes).
 import { syncPlayerCosmetics, playEmote } from './cosmetics.js?v=9.0';
+// Step 3 AAA visuals: pooled weapon-trail ribbons (enhancedcombatvfx.js).
+import { WeaponTrailPool } from './enhancedcombatvfx.js?v=9.1';
 // [perf-workstream] batched mob threat rings (Phase 4).
 import { RingBatcher, isRingBatchingEnabled } from './perf/ringBatcher.js';
+// [Step 5] Colorblind palettes for overhead health bars (ui/theme.js).
+import { COLORBLIND_PALETTES } from './ui/theme.js';
+
+// Step 2 (mobile perf): module-level scratch vector for the per-frame
+// position lerps in syncPlayers / syncMobs / syncBoss — replaces one fresh
+// THREE.Vector3 per entity per frame.
+const _lerpTarget = new THREE.Vector3();
+// Step 3: scratch vectors for weapon-trail anchor sampling (no allocation
+// while a swing is live).
+const _tipV = new THREE.Vector3();
+const _baseV = new THREE.Vector3();
+
+// Step 5 (loot depth): visible gear — cached procedural weapon templates.
+// One template per (weapon type × rarity); attaching clones the template
+// (shared geometry/material), so equipping costs no new GLB load and no
+// per-equip GPU upload beyond the first build of that variant. Armor tint
+// reuses the existing pbrMats pipeline (no new materials per equip).
+const _gearWeaponCache = new Map();
+const _gearGripMat = new THREE.MeshStandardMaterial({ color: 0x1a1025, metalness: 0.6, roughness: 0.6 });
+const _gearGoldMat = new THREE.MeshStandardMaterial({ color: 0xd4af37, metalness: 0.9, roughness: 0.3 });
+const _gearWeaponTipY = { greatsword: 1.6, hammer: 1.45, scythe: 1.6, staff: 1.6, daggers: 1.05, bow: 1.1 };
+const _gearClassTipY = { juggernaut: 1.45, cleric: 1.5, rogue: 1.05, mage: 1.75, ranger: 1.1, necromancer: 2.1 };
+const _gearRarityRank = { common: 0, uncommon: 1, rare: 2, epic: 3, legendary: 4, mythic: 5 };
+const _gearRarityGlow = { common: 0.25, uncommon: 0.4, rare: 0.6, epic: 0.85, legendary: 1.0, mythic: 1.2 };
+
+function _gearWeaponType(name) {
+  const n = String(name || '').toLowerCase();
+  if (n.includes('scythe')) return 'scythe';
+  if (n.includes('staff') || n.includes('scepter') || n.includes('sceptre')) return 'staff';
+  if (n.includes('dagger')) return 'daggers';
+  if (n.includes('bow')) return 'bow';
+  if (n.includes('hammer') || n.includes('maul') || n.includes('warhammer')) return 'hammer';
+  return 'greatsword'; // greatsword / blade / reaver / anything else reads as a sword
+}
+
+function _gearBladeMat(colorHex, rarity) {
+  const hex = /^#[0-9a-fA-F]{6}$/.test(colorHex) ? colorHex : '#c0c6d4';
+  return new THREE.MeshStandardMaterial({
+    color: hex, emissive: hex,
+    emissiveIntensity: _gearRarityGlow[rarity] ?? 0.4,
+    metalness: 0.85, roughness: 0.25
+  });
+}
+
+function _gearMesh(geo, mat, x = 0, y = 0, z = 0) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z);
+  return m;
+}
+
+// Builds (and caches) one weapon template. Grip sits at local y≈0, blade up.
+function _buildGearWeaponTemplate(type, colorHex, rarity) {
+  const key = `${type}|${rarity}|${colorHex}`;
+  const hit = _gearWeaponCache.get(key);
+  if (hit) return hit;
+  const blade = _gearBladeMat(colorHex, rarity);
+  const g = new THREE.Group();
+  if (type === 'greatsword') {
+    g.add(_gearMesh(new THREE.CylinderGeometry(0.05, 0.05, 0.5, 8), _gearGripMat, 0, -0.1, 0));
+    g.add(_gearMesh(new THREE.BoxGeometry(0.36, 0.07, 0.12), _gearGoldMat, 0, 0.18, 0));
+    g.add(_gearMesh(new THREE.BoxGeometry(0.16, 1.25, 0.05), blade, 0, 0.85, 0));
+    const tip = _gearMesh(new THREE.ConeGeometry(0.08, 0.32, 4), blade, 0, 1.62, 0);
+    tip.rotation.y = Math.PI / 4;
+    g.add(tip);
+  } else if (type === 'hammer') {
+    g.add(_gearMesh(new THREE.CylinderGeometry(0.06, 0.07, 2.0, 8), _gearGoldMat, 0, 0.35, 0));
+    g.add(_gearMesh(new THREE.BoxGeometry(0.55, 0.5, 0.9), _gearGripMat, 0, 1.15, 0));
+    g.add(_gearMesh(new THREE.BoxGeometry(0.58, 0.2, 0.94), blade, 0, 1.15, 0));
+  } else if (type === 'scythe') {
+    g.add(_gearMesh(new THREE.CylinderGeometry(0.055, 0.065, 2.6, 8), _gearGoldMat, 0, 0.45, 0));
+    const arc = _gearMesh(new THREE.TorusGeometry(0.72, 0.085, 6, 16, Math.PI * 0.78), blade, 0.46, 1.48, 0);
+    arc.rotation.z = Math.PI / 4;
+    g.add(arc);
+  } else if (type === 'staff') {
+    g.add(_gearMesh(new THREE.CylinderGeometry(0.05, 0.07, 2.3, 8), _gearGoldMat, 0, 0.4, 0));
+    g.add(_gearMesh(new THREE.TorusGeometry(0.32, 0.05, 8, 20), _gearGoldMat, 0, 1.25, 0));
+    g.add(_gearMesh(new THREE.OctahedronGeometry(0.24, 1), blade, 0, 1.5, 0));
+  } else if (type === 'daggers') {
+    g.add(_gearMesh(new THREE.CylinderGeometry(0.04, 0.04, 0.34, 8), _gearGripMat, 0, 0, 0));
+    g.add(_gearMesh(new THREE.BoxGeometry(0.28, 0.06, 0.1), _gearGoldMat, 0, 0.16, 0));
+    g.add(_gearMesh(new THREE.ConeGeometry(0.11, 0.88, 4), blade, 0, 0.58, 0));
+  } else { // bow
+    const limbs = _gearMesh(new THREE.TorusGeometry(0.82, 0.06, 8, 24, Math.PI), blade, 0, 0.25, 0.28);
+    limbs.rotation.y = Math.PI / 2;
+    g.add(limbs);
+    g.add(_gearMesh(new THREE.CylinderGeometry(0.015, 0.015, 1.62, 6), _gearGripMat, 0, 0.25, 0.28));
+    const arrow = _gearMesh(new THREE.CylinderGeometry(0.025, 0.025, 1.15, 6), blade, 0, 0.25, 0.55);
+    arrow.rotation.x = Math.PI / 2;
+    g.add(arrow);
+  }
+  _gearWeaponCache.set(key, g);
+  return g;
+}
+
+function _gearBase(mat) {
+  if (!mat || !mat.isMeshStandardMaterial || mat.userData._gearBase) return;
+  mat.userData._gearBase = {
+    color: mat.color ? mat.color.getHex() : 0xffffff,
+    emissive: mat.emissive ? mat.emissive.getHex() : 0x000000,
+    emissiveIntensity: mat.emissiveIntensity || 0
+  };
+}
+
+function _gearRestore(mat) {
+  const b = mat && mat.userData && mat.userData._gearBase;
+  if (!b) return;
+  if (mat.color) mat.color.setHex(b.color);
+  if (mat.emissive) mat.emissive.setHex(b.emissive);
+  mat.emissiveIntensity = b.emissiveIntensity;
+  mat.needsUpdate = true;
+}
 
 export class EntityManager {
   constructor(scene) {
@@ -39,6 +152,20 @@ export class EntityManager {
     // Cinder thrall death crumbles: meshes removed from mobMeshes but kept
     // in-scene while the crumble/sink + fade plays (~1.5s).
     this._cinderDeaths = new Map();
+    // [Step 5] Accessibility state for overhead health bars (driven by
+    // QualityOfLife via the settings panel; defaults match the old behavior).
+    this.showEnemyHealth = true;
+    this.colorblindMode = 'off';
+    this.largeBars = false;
+    // Step 3 AAA visuals: pooled weapon-trail ribbons, owned here so swings
+    // render with zero main.js wiring (gold heroes, blood-red boss, ember
+    // mobs). Fixed pool, preallocated geometry — see WeaponTrailPool.
+    this.trailPool = new WeaponTrailPool(scene);
+    // Step 3: low-health vignette driver — the EnhancedCombatVFX instance
+    // (feelFX) lives on the game app. Prefer setFeelFX() injection; fall
+    // back to the window.gameApp lookup the audiomanager/narrator already
+    // use. Either way this stays a no-op until feelFX exists.
+    this.feelFX = null;
     // Phase 4 (workstream 6: PERFORMANCE PASS): distance-LOD manager,
     // injected by the game app via setLodManager().
     this.lodManager = null;
@@ -143,7 +270,38 @@ export class EntityManager {
   // + fade, owned by this._cinderDeaths instead of instant removal).
   _mountCinderThrall(group, cinderRoot, scale) {
     const url = '/assets/models/cinder_thrall.glb';
+    const lod1Url = '/assets/models/cinder_thrall_lod1.glb';
     const c = group.userData.cinder;
+    // Decimated LOD1 clone (3,830 tris) for the mid tier — same material
+    // treatment as LOD0 (cloned materials + lava-crack emissive) so the
+    // death fade in c.mats covers it. Stored on c.modelLod1; the
+    // LODManager inserts it into the THREE.LOD (see registerCinder /
+    // addCinderMidLevel in lodSystem.js).
+    const mountLod1 = (gltfScene) => {
+      const clone = gltfScene.clone(true);
+      clone.scale.set(scale, scale, scale);
+      clone.traverse((node) => {
+        if (!node.isMesh) return;
+        node.castShadow = true;
+        node.receiveShadow = true;
+        const srcMats = Array.isArray(node.material) ? node.material : [node.material];
+        const mats = [];
+        for (const src of srcMats) {
+          if (!src || !src.isMeshStandardMaterial) { mats.push(src); continue; }
+          const mat = src.clone();
+          if (mat.map && !mat.emissiveMap) mat.emissiveMap = mat.map;
+          mat.emissive = new THREE.Color(0xff5a1a);
+          mat.emissiveIntensity = 0.85;
+          mats.push(mat);
+          c.mats.push(mat);
+        }
+        node.material = Array.isArray(node.material) ? mats : mats[0];
+      });
+      c.modelLod1 = clone;
+      upgradeCharacterMaterials(clone, this._charEnvMap);
+      enableCharacterLightLayer(clone);
+      if (this.lodManager) this.lodManager.addCinderMidLevel(group);
+    };
     const mount = (gltfScene) => {
       const clone = gltfScene.clone(true);
       clone.scale.set(scale, scale, scale);
@@ -177,6 +335,18 @@ export class EntityManager {
       cinderRoot.add(clone);
       c.model = clone;
       c.loaded = true;
+      // Decimated LOD1 GLB for the mid tier — same cache pattern as
+      // LOD0. If it is already cached it mounts now and registerCinder
+      // picks it up; otherwise it arrives async and addCinderMidLevel
+      // inserts it into the THREE.LOD when ready.
+      if (this.glbCache[lod1Url]) {
+        mountLod1(this.glbCache[lod1Url]);
+      } else {
+        this.gltfLoader.load(lod1Url, (gltf) => {
+          this.glbCache[lod1Url] = gltf.scene;
+          mountLod1(gltf.scene);
+        }, undefined, () => {});
+      }
       // Phase 4 (workstream 6: PERFORMANCE PASS): far-tier impostor for the
       // 37k-vert GLB — the LODManager swaps model <-> impostor by distance
       // with hysteresis.
@@ -375,7 +545,10 @@ export class EntityManager {
       const prevX = group.position.x;
       const prevZ = group.position.z;
       const targetY = p.isDowned ? 0.35 : (p.y || 0);
-      group.position.lerp(new THREE.Vector3(p.x, targetY, p.z), 0.42);
+      // Step 4: a knockback shove closes fast (no teleporting, but no lazy
+      // glide either) — the server displacement is authoritative.
+      const kbDist = Math.hypot(p.x - group.position.x, targetY - group.position.y, p.z - group.position.z);
+      group.position.lerp(_lerpTarget.set(p.x, targetY, p.z), kbDist > 1.0 ? 0.6 : 0.42);
       group.userData.jumpHeight = p.y || 0;
 
       // Keep ground identifier ring planted on the dungeon floor while hero jumps!
@@ -429,6 +602,11 @@ export class EntityManager {
       // Idempotent — only re-tints when the snapshot's cosmetic ids change.
       syncPlayerCosmetics(group, p.skinId || null, p.weaponGlow || null, this.cosmeticDefs);
 
+      // Step 5 (loot depth): visible gear — weapon mesh swap per equipped
+      // weapon type/rarity + armor tint per armor rarity. Runs after the
+      // cosmetic sync; idempotent via its own signature (gear + skin + glow).
+      this.applyGearVisuals(group, p.gearVisual || null, p.skinId || null, p.weaponGlow || null);
+
       // Toggle Soul Overdrive (4+ Kill Streak) Blazing Floor Ring
       if (p.overdrive) {
         if (!group.userData.overdriveRing) {
@@ -453,7 +631,13 @@ export class EntityManager {
 
       const displayLabel = p.streakCount >= 3 ? `${p.name} 🔥x${p.streakCount}` : p.name;
       this.updateOverheadBar(group, p.hp, p.maxHp, displayLabel, false, isLocal);
-      detectDamage(group, p.hp); // characters track: hit flash on hp drop
+      // Step 3: a real hp drop plays the hurt pose (throttled in _playHit);
+      // the local hero also drives the low-health vignette.
+      if (detectDamage(group, p.hp) && !p.isDowned) this._playHit(group);
+      // Step 4: server stagger flag -> flinch pose + shake + violet flash
+      // (player stagger lasts 0.35s; the server sends no player staggerT).
+      if (!p.isDowned) this._syncStagger(group, p.staggered, 0.35);
+      if (isLocal) this._updateLowHealth(p.hp, p.maxHp);
     }
   }
 
@@ -524,18 +708,193 @@ export class EntityManager {
     return auraGroup;
   }
 
+  // Step 3: inject the pooled VFX instance (feelFX) for the low-health
+  // vignette. main.js can call this in one line next to setLodManager() /
+  // setRenderer(); until then _resolveFeelFX() falls back to window.gameApp.
+  setFeelFX(fx) {
+    this.feelFX = fx || null;
+  }
+
+  _resolveFeelFX() {
+    if (this.feelFX) return this.feelFX;
+    try {
+      const app = (typeof window !== 'undefined' && window.gameApp) || null;
+      if (app && app.feelFX) { this.feelFX = app.feelFX; return this.feelFX; }
+    } catch (e) { /* VFX must never break sync */ }
+    return null;
+  }
+
+  // Step 3: start a pooled weapon-trail ribbon on a group's weapon anchors
+  // (userData.weaponTip / weaponBase, stamped at build time). Gold heroes,
+  // blood-red boss, ember mobs. No-op when the group has no anchors.
+  // priority 1 = hero/boss (steals a mob slot when the pool is full).
+  _startWeaponTrail(group, colorHex, life, priority = 0) {
+    if (!this.trailPool) return;
+    const u = group.userData;
+    if (!u || !u.weaponTip || !u.weaponBase) return;
+    u.weaponTip.getWorldPosition(_tipV);
+    u.weaponBase.getWorldPosition(_baseV);
+    const slot = this.trailPool.start(colorHex, life, _tipV, _baseV, priority);
+    if (slot >= 0) {
+      u._trailSlot = slot;
+      u._trailT = life;
+    }
+  }
+
+  // Step 3: sample one live trail per frame while its swing window lasts.
+  // Called from update() for heroes, mobs and the boss. When the window
+  // ends the slot is released and the pool fades the ribbon out itself.
+  _sampleWeaponTrail(group, dt) {
+    const u = group.userData;
+    if (!u || u._trailSlot === undefined || u._trailSlot < 0) return;
+    u._trailT -= dt;
+    if (u._trailT <= 0 || !u.weaponTip || !u.weaponBase) {
+      u._trailSlot = -1;
+      return;
+    }
+    u.weaponTip.getWorldPosition(_tipV);
+    u.weaponBase.getWorldPosition(_baseV);
+    this.trailPool.sample(u._trailSlot, _tipV, _baseV);
+  }
+
+  // Step 4: stagger reaction — on the transition into stagger, play the
+  // hurt pose + a violet hit-flash + one burst of dark sparks (gothic
+  // palette, no cartoon stars); _tickStaggerVisual owns the lean/shake
+  // while it lasts. No-op when the group is already showing the stagger.
+  _syncStagger(group, staggered, dur) {
+    const u = group.userData;
+    if (!u) return;
+    if (staggered && !u._staggerOn) {
+      u._staggerOn = true;
+      u._staggerAnimT = Math.max(0.3, dur || 0.8);
+      u._staggerDur = u._staggerAnimT;
+      try { if (u.animator) u.animator.play('hit'); } catch (e) { /* anim must never break sync */ }
+      try { triggerHitFlash(group, 1.2); } catch (e) { /* VFX must never break sync */ }
+      const fx = this._resolveFeelFX();
+      if (fx && typeof fx.hitSparks === 'function') {
+        try { fx.hitSparks(group.position.x, group.position.y + 1.4, group.position.z, 10, 0x9d4edd); } catch (e) { /* VFX must never break sync */ }
+      }
+    } else if (!staggered) {
+      u._staggerOn = false;
+    }
+  }
+
+  // Step 4: while a stagger is showing, reel the body back and shake it.
+  // Lean rides the body's own pivot (mob bodyRoot / hero rootBone / boss
+  // bodyGroup); the shake is a small roll on the group so it never fights
+  // the downed pose (rotation.x) or the facing (rotation.y). The pose is
+  // restored exactly once when the timer runs out.
+  _tickStaggerVisual(group, dt) {
+    const u = group.userData;
+    if (!u || !u._staggerAnimT || u._staggerAnimT <= 0) return;
+    u._staggerAnimT -= dt;
+    const t = performance.now() / 1000;
+    const k = Math.max(0, u._staggerAnimT / (u._staggerDur || 0.8));
+    group.rotation.z = Math.sin(t * 42) * 0.035 * k;
+    const lean = u.bodyRoot || u.rootBone || u.bodyGroup || null;
+    if (lean) lean.rotation.x = -0.28 * k;
+    if (u._staggerAnimT <= 0) {
+      group.rotation.z = 0;
+      if (lean) lean.rotation.x = 0;
+      u._staggerAnimT = 0;
+    }
+  }
+
+  // Step 3: throttled hurt reaction. A real hp drop plays the 'hit' pose —
+  // animator priority cuts attacks but never death. The 0.35s gate stops
+  // multi-tick damage from locking the character in a hit loop.
+  _playHit(group) {
+    const u = group.userData;
+    if (!u || !u.animator) return;
+    const now = performance.now() / 1000;
+    if (u._lastHitAnimT !== undefined && now - u._lastHitAnimT < 0.35) return;
+    u._lastHitAnimT = now;
+    try { u.animator.play('hit'); } catch (e) { /* anim must never break sync */ }
+  }
+
+  // Step 3: nearest live player distance (horizontal) for the mob/boss
+  // attack heuristic below. Infinity when no players are synced yet.
+  _nearestPlayerDist(group) {
+    let best = Infinity;
+    for (const p of this.playerMeshes.values()) {
+      if (!p || !p.position) continue;
+      const d = Math.hypot(p.position.x - group.position.x, p.position.z - group.position.z);
+      if (d < best) best = d;
+    }
+    return best;
+  }
+
+  // Step 3: enemies have no server attack broadcast (only player_attack_fx
+  // exists), so the swing is driven off the only authoritative signal the
+  // client has: a live mob that has closed to melee range and stopped
+  // moving. Cooldown mirrors the server's attack cadence (~1.25s).
+  // Ranged/caster types channel instead of lunging.
+  _maybeMobAttack(group, m, now) {
+    const u = group.userData;
+    if (!u || !u.animator || u.isMoving) return;
+    if (m.statuses && m.statuses.frozen) return;
+    if (u._nextAttackAt !== undefined && now < u._nextAttackAt) return;
+    if (this._nearestPlayerDist(group) > 2.8) return;
+    u._nextAttackAt = now + 1.25;
+    const ranged = m.type === 'bone_archer' || m.type === 'blight_necrolyte' || m.type === 'elite_lich';
+    try {
+      if (ranged) u.animator.play('cast');
+      else {
+        u.animator.play('attack');
+        this._startWeaponTrail(group, 0xff4422, 0.3);
+      }
+    } catch (e) { /* anim must never break sync */ }
+  }
+
+  // Step 3: same heuristic for the boss (bigger reach, slower cadence,
+  // blood-red maul trail).
+  _maybeBossAttack(group, now) {
+    const u = group.userData;
+    if (!u || !u.animator || u.isMoving) return;
+    if (u._nextAttackAt !== undefined && now < u._nextAttackAt) return;
+    if (this._nearestPlayerDist(group) > 4.5) return;
+    u._nextAttackAt = now + 1.6;
+    try {
+      u.animator.play('attack');
+      this._startWeaponTrail(group, 0xcc1122, 0.45, 1);
+    } catch (e) { /* anim must never break sync */ }
+  }
+
+  // Step 3: low-health vignette for the LOCAL hero only. Called every
+  // snapshot tick from syncPlayers; the VFX side pulses while HP < 30%.
+  _updateLowHealth(hp, maxHp) {
+    if (typeof hp !== 'number' || !(maxHp > 0)) return;
+    const fx = this._resolveFeelFX();
+    if (!fx || typeof fx.setLowHealth !== 'function') return;
+    try { fx.setLowHealth(hp / maxHp); } catch (e) { /* vignette must never break sync */ }
+  }
+
   // Trigger attack slash animation on a specific player mesh
-  triggerAttackAnimation(playerId) {
+  triggerAttackAnimation(playerId, opts = {}) {
     const group = this.playerMeshes.get(playerId);
     if (group && group.userData) {
+      // Step 3: heavy swings (opts.heavy, e.g. ability/2H attacks) play the
+      // attack slower and longer — a visible windup instead of a fast
+      // swipe — plus a harder root lunge and a longer gold trail. Light
+      // swings keep the original timing exactly. No caller passes heavy
+      // yet (main.js:222/1478 call with playerId only); the wiring is one
+      // line at the call site when the action carries the flag.
+      const heavy = !!opts.heavy;
       // Phase 2: the animator plays a real attack clip (or procedural upper-layer
       // swing); legacy lunge only for non-animator groups.
       if (group.userData.animator) {
-        group.userData.animator.play('attack');
+        group.userData.animator.play('attack', heavy ? { duration: 0.68 } : {});
+        // Root lunge accompanies the clip too (the clip's planar root motion
+        // is killed by MixamoRig's rootMotion:'y', so this is the only
+        // forward weight in the swing — and it never translates the group,
+        // so feet can't slide).
+        triggerAttackLunge(group, heavy ? 1.6 : 1);
       } else {
         group.userData.attackTimer = 0.28;
-        triggerAttackLunge(group); // characters track: root forward lunge
+        triggerAttackLunge(group, heavy ? 1.6 : 1); // characters track: root forward lunge
       }
+      // Step 3: pooled gold weapon trail on every hero swing.
+      this._startWeaponTrail(group, 0xffd700, heavy ? 0.45 : 0.32, 1);
     }
   }
 
@@ -560,6 +919,98 @@ export class EntityManager {
     delete group.userData._activeSkinId;
     delete group.userData._activeWeaponGlowId;
     syncPlayerCosmetics(group, skinId || null, weaponGlowId || null, this.cosmeticDefs);
+  }
+
+  // --- Step 5 (loot depth): VISIBLE GEAR CHANGES ---
+  // Equipping a weapon/armor piece visibly changes the hero model:
+  //   - weapon: the class weapon hides and a procedural weapon mesh for the
+  //     equipped item's type (greatsword / scythe / staff / daggers / bow /
+  //     hammer) appears, bladed in the item's rarity color (brighter for
+  //     higher rarities). Templates are cached module-level and cloned on
+  //     attach — no new GLB loads, no per-equip GPU uploads.
+  //   - armor: rare+ armor retints the trim (hot metal) emissive to the
+  //     armor's rarity color; epic+ also tints the armor plates toward it.
+  //     Common/uncommon armor restores the class-default look exactly.
+  // Idempotent: a signature on group.userData re-applies only when the gear,
+  // skin, or glow changes, so a skin re-tint never permanently wipes the
+  // gear tint (and vice versa). Weapon-trail anchors (tip/base) move with
+  // the visible weapon so trails follow the swapped mesh.
+  applyGearVisuals(group, gearVisual, skinId, weaponGlowId) {
+    const u = group && group.userData;
+    if (!u || !u.rightArm) return;
+    const w = gearVisual && gearVisual.weapon;
+    const a = gearVisual && gearVisual.armor;
+    const sig = `${w ? w.name + '|' + w.rarity : 'none'}|${a ? a.rarity : 'none'}|${skinId || ''}|${weaponGlowId || ''}`;
+    if (u._gearVisualSig === sig) return;
+    u._gearVisualSig = sig;
+    this._applyGearWeapon(group, w);
+    this._applyGearArmorTint(group, a);
+  }
+
+  _applyGearWeapon(group, weapon) {
+    const u = group.userData;
+    const rightArm = u.rightArm;
+    const classWeapon = u.weaponGroup;
+    const tip = u.weaponTip;
+    const base = u.weaponBase;
+    const classTipY = _gearClassTipY[u.classKey] || 1.5;
+
+    if (!weapon) {
+      // No gear weapon: restore the class weapon + its trail anchors.
+      if (u._gearWeaponNode) {
+        rightArm.remove(u._gearWeaponNode);
+        u._gearWeaponNode = null;
+      }
+      if (classWeapon) {
+        classWeapon.visible = true;
+        if (tip) { classWeapon.add(tip); tip.position.set(0, classTipY, 0); }
+        if (base) { classWeapon.add(base); base.position.set(0, -0.1, 0); }
+      }
+      return;
+    }
+
+    const type = _gearWeaponType(weapon.name);
+    const template = _buildGearWeaponTemplate(type, weapon.color, weapon.rarity);
+    if (u._gearWeaponNode) rightArm.remove(u._gearWeaponNode);
+    const node = template.clone();
+    node.position.set(0, -0.6, 0.18);
+    rightArm.add(node);
+    u._gearWeaponNode = node;
+    if (classWeapon) classWeapon.visible = false;
+    // Trail anchors ride the visible weapon so swings trail the swap.
+    if (tip) { node.add(tip); tip.position.set(0, _gearWeaponTipY[type] || 1.5, 0); }
+    if (base) { node.add(base); base.position.set(0, -0.1, 0); }
+  }
+
+  _applyGearArmorTint(group, armor) {
+    const u = group.userData;
+    if (!Array.isArray(u.pbrMats)) return;
+    const rank = armor ? (_gearRarityRank[armor.rarity] ?? 0) : 0;
+    const hex = armor && /^#[0-9a-fA-F]{6}$/.test(armor.color) ? armor.color : null;
+    const tint = hex ? new THREE.Color(hex) : null;
+    for (const rec of u.pbrMats) {
+      const mat = rec.mat;
+      if (!mat || !mat.isMeshStandardMaterial) continue;
+      _gearBase(mat);
+      if (rank < 2 || !tint) {
+        _gearRestore(mat);
+        continue;
+      }
+      const hot = (mat.emissiveIntensity || 0) >= 0.4;
+      if (rec.kind === 'metal' && hot) {
+        // Trim: rarity-colored glow (stronger for epic+).
+        mat.emissive.copy(tint);
+        mat.emissiveIntensity = rank >= 3 ? 0.7 : 0.45;
+        mat.needsUpdate = true;
+      } else if (rec.kind === 'metal' && rank >= 3) {
+        // Plates: tint toward the rarity color (epic+ only).
+        const b = mat.userData._gearBase;
+        mat.color.setHex(b.color).lerp(tint, 0.25);
+        mat.needsUpdate = true;
+      } else {
+        _gearRestore(mat);
+      }
+    }
   }
 
   // --- AAA CLASS-UNIQUE ARTICULATED 3D HERO MODELS ---
@@ -927,6 +1378,9 @@ export class EntityManager {
       rightArm,
       // Phase 3 cosmetic shop: mainhand weapon group, for weapon-glow retinting.
       weaponGroup: (rightArm.userData && rightArm.userData.weapon) || null,
+      // Step 3: weapon-trail anchors (grip -> tip) on the mainhand weapon.
+      weaponTip: (rightArm.userData && rightArm.userData.weaponTip) || null,
+      weaponBase: (rightArm.userData && rightArm.userData.weaponBase) || null,
       cape,
       angelWings,
       classOrbiters,
@@ -1026,6 +1480,16 @@ export class EntityManager {
       weapon.position.set(0, -0.6, 0.18);
       armPivot.add(weapon);
       armPivot.userData.weapon = weapon;
+      // Step 3: weapon-trail anchors (grip -> tip in weapon-local space).
+      // Tip heights follow the per-class weapon build in createClassMainWeapon.
+      const tipY = { juggernaut: 1.45, cleric: 1.5, rogue: 1.05, mage: 1.75, ranger: 1.1, necromancer: 2.1 }[classKey] || 1.5;
+      const tip = new THREE.Object3D();
+      tip.position.set(0, tipY, 0);
+      const base = new THREE.Object3D();
+      base.position.set(0, -0.1, 0);
+      weapon.add(tip, base);
+      armPivot.userData.weaponTip = tip;
+      armPivot.userData.weaponBase = base;
     }
 
     return armPivot;
@@ -1271,11 +1735,19 @@ export class EntityManager {
         this.scene.add(group);
       }
 
-      group.position.lerp(new THREE.Vector3(m.x, m.y || 0, m.z), 0.35);
+      // Step 4: knockback displacement rides the authoritative x/z — close
+      // a shove fast (0.6) instead of gliding, never teleport.
+      const kbDist = Math.hypot(m.x - group.position.x, (m.y || 0) - group.position.y, m.z - group.position.z);
+      group.position.lerp(_lerpTarget.set(m.x, m.y || 0, m.z), kbDist > 1.0 ? 0.6 : 0.35);
       // Phase 2: movement tracking for the animation state machine.
       group.userData.isMoving = Math.hypot(m.x - group.position.x, m.z - group.position.z) > 0.05;
       this.updateOverheadBar(group, m.hp, m.maxHp, m.name, true, false);
-      detectDamage(group, m.hp); // characters track: hit flash on hp drop
+      // Step 3: real hp drop -> hurt pose; closed to melee + stopped ->
+      // attack swing (see _maybeMobAttack — no server attack broadcast).
+      if (detectDamage(group, m.hp)) this._playHit(group);
+      // Step 4: server stagger flag -> flinch pose + shake + violet flash.
+      this._syncStagger(group, m.staggered, m.staggerT || 0.8);
+      this._maybeMobAttack(group, m, performance.now() / 1000);
 
       if (m.statuses && m.statuses.frozen) {
         if (!group.userData.iceCube) {
@@ -1593,6 +2065,17 @@ export class EntityManager {
     group.userData.orbitGroup = orbitGroup;
     group.userData.mobType = m.type;
     group.userData.phase = Math.random() * Math.PI * 2;
+    // Step 3: weapon-trail anchors — a generic swipe line on the body's
+    // front-right (where the melee types carry their blade). The trail
+    // follows the lunge, so it reads as a claw/swipe arc even for types
+    // whose weapon mesh isn't separately stored.
+    const mobTip = new THREE.Object3D();
+    mobTip.position.set(0.55, 1.7, 0.35);
+    const mobBase = new THREE.Object3D();
+    mobBase.position.set(0.55, 0.45, 0.3);
+    bodyRoot.add(mobTip, mobBase);
+    group.userData.weaponTip = mobTip;
+    group.userData.weaponBase = mobBase;
 
     this.createOverheadBar(group, m.name, true, false);
     // characters track: PBR pass, rim-light layer, blob shadow, combat anim
@@ -1620,7 +2103,10 @@ export class EntityManager {
       this.scene.add(this.bossMesh);
     }
 
-    this.bossMesh.position.lerp(new THREE.Vector3(bossData.x, bossData.y || 0, bossData.z), 0.35);
+    // Step 4: knockback displacement rides the authoritative x/z — close
+    // a shove fast (0.6) instead of gliding, never teleport.
+    const kbDist = Math.hypot(bossData.x - this.bossMesh.position.x, (bossData.y || 0) - this.bossMesh.position.y, bossData.z - this.bossMesh.position.z);
+    this.bossMesh.position.lerp(_lerpTarget.set(bossData.x, bossData.y || 0, bossData.z), kbDist > 1.0 ? 0.6 : 0.35);
     // Phase 2: movement tracking for the animation state machine.
     this.bossMesh.userData.isMoving = Math.hypot(bossData.x - this.bossMesh.position.x, bossData.z - this.bossMesh.position.z) > 0.08;
     if (bossData.rotation !== undefined) {
@@ -1631,7 +2117,12 @@ export class EntityManager {
       this.bossMesh.userData.veinsMat.emissiveIntensity = 4.5;
     }
 
-    detectDamage(this.bossMesh, bossData.hp); // characters track: hit flash
+    // Step 3: real hp drop -> hurt pose; closed to melee + stopped ->
+    // maul swing (see _maybeBossAttack — no server attack broadcast).
+    if (detectDamage(this.bossMesh, bossData.hp)) this._playHit(this.bossMesh);
+    // Step 4: server stagger flag -> flinch pose + shake + violet flash.
+    this._syncStagger(this.bossMesh, bossData.staggered, bossData.staggerT || 1.0);
+    if (!bossData.isDead) this._maybeBossAttack(this.bossMesh, performance.now() / 1000);
 
     // When Boss dies: tip-over + fade the colossus, leave the Molten Soul-Ring.
     if (bossData.isDead) {
@@ -1774,6 +2265,14 @@ export class EntityManager {
     hammerGroup.position.set(1.85, 2.35, 0.65);
     hammerGroup.rotation.x = -Math.PI / 6;
     bodyGroup.add(hammerGroup);
+    // Step 3: blood-red trail anchors — maul head (tip) to haft butt (base).
+    const maulTip = new THREE.Object3D();
+    maulTip.position.set(0, 2.9, 0);
+    const maulBase = new THREE.Object3D();
+    maulBase.position.set(0, -2.1, 0);
+    hammerGroup.add(maulTip, maulBase);
+    group.userData.weaponTip = maulTip;
+    group.userData.weaponBase = maulBase;
 
     // 6. Death Crater Ring (Shown when Malakor is vanquished)
     const deathCrater = new THREE.Group();
@@ -1794,6 +2293,59 @@ export class EntityManager {
   }
 
   // --- OVERHEAD HEALTH BARS ---
+  // [Step 5] Enemy-health toggle: hides/shows every hostile overhead bar
+  // live. Player bars are untouched. Re-applies to existing bars at once.
+  setShowEnemyHealth(v) {
+    this.showEnemyHealth = !!v;
+    for (const group of this.mobMeshes.values()) {
+      if (group.userData.barSprite) {
+        group.userData.barSprite.visible = this.showEnemyHealth;
+      }
+    }
+    // Boss overhead bar (if one exists) follows the same rule.
+    if (this.bossMesh && this.bossMesh.userData.barSprite) {
+      this.bossMesh.userData.barSprite.visible = this.showEnemyHealth;
+    }
+  }
+
+  // [Step 5] Colorblind mode: re-draws every existing overhead bar with the
+  // new palette (hostile red -> orange/amber, ally green -> blue/teal).
+  setColorblindMode(mode) {
+    this.colorblindMode = COLORBLIND_PALETTES[mode] ? mode : 'off';
+    for (const map of [this.playerMeshes, this.mobMeshes]) {
+      for (const group of map.values()) {
+        const u = group.userData;
+        if (u.barCanvas && u._lastBar) {
+          this.drawOverheadBar(u.barCanvas, u.barTexture, u._lastBar.hp, u._lastBar.maxHp,
+            u._lastBar.name, u._lastBar.isHostile, u._lastBar.isLocal);
+        }
+      }
+    }
+  }
+
+  // [Step 5] Large bars: scales every overhead bar sprite (2.4x0.6 -> 3.4x0.85).
+  setLargeBars(v) {
+    this.largeBars = !!v;
+    const s = this.largeBars ? [3.4, 0.85] : [2.4, 0.6];
+    for (const map of [this.playerMeshes, this.mobMeshes]) {
+      for (const group of map.values()) {
+        if (group.userData.barSprite) group.userData.barSprite.scale.set(s[0], s[1], 1);
+      }
+    }
+    if (this.bossMesh && this.bossMesh.userData.barSprite) {
+      this.bossMesh.userData.barSprite.scale.set(s[0], s[1], 1);
+    }
+  }
+
+  // Verify hook: live accessibility state of the overhead-bar system.
+  getOverheadBarState() {
+    return {
+      showEnemyHealth: this.showEnemyHealth,
+      colorblindMode: this.colorblindMode,
+      largeBars: this.largeBars,
+    };
+  }
+
   createOverheadBar(parent, name, isHostile = false, isLocal = false) {
     const canvas = document.createElement('canvas');
     canvas.width = 160;
@@ -1801,8 +2353,11 @@ export class EntityManager {
     const texture = new THREE.CanvasTexture(canvas);
     const spriteMat = new THREE.SpriteMaterial({ map: texture, depthTest: false });
     const sprite = new THREE.Sprite(spriteMat);
-    sprite.scale.set(2.4, 0.6, 1);
+    // [Step 5] Large-bars scale applies at creation too.
+    sprite.scale.set(this.largeBars ? 3.4 : 2.4, this.largeBars ? 0.85 : 0.6, 1);
     sprite.position.y = isHostile ? 2.8 : 3.4;
+    // [Step 5] A hidden enemy-health setting hides hostile bars at creation.
+    sprite.visible = !(isHostile && !this.showEnemyHealth);
 
     parent.userData.barCanvas = canvas;
     parent.userData.barTexture = texture;
@@ -1814,6 +2369,13 @@ export class EntityManager {
 
   updateOverheadBar(parent, hp, maxHp, name, isHostile = false, isLocal = false) {
     if (!parent.userData.barCanvas) return;
+    // [Step 5] Remember the last drawn values so setColorblindMode() can
+    // re-draw existing bars without waiting for the next snapshot.
+    parent.userData._lastBar = { hp, maxHp, name, isHostile, isLocal };
+    // [Step 5] Enemy-health toggle: hide hostile bars live, restore on enable.
+    if (parent.userData.barSprite) {
+      parent.userData.barSprite.visible = !(isHostile && !this.showEnemyHealth);
+    }
     this.drawOverheadBar(parent.userData.barCanvas, parent.userData.barTexture, hp, maxHp, name, isHostile, isLocal);
   }
 
@@ -1827,14 +2389,17 @@ export class EntityManager {
     ctx.lineWidth = 3;
     const displayName = isLocal ? `★ ${name} (YOU)` : name;
     ctx.strokeText(displayName, 80, 14);
-    ctx.fillStyle = isLocal ? '#2ecc71' : (isHostile ? '#ff6655' : '#ffffff');
+    // [Step 5] Colorblind palette: hostile name/fill and ally green are
+    // re-mapped (default: hostile #ff6655/#ff3322, local #2ecc71).
+    const pal = COLORBLIND_PALETTES[this.colorblindMode] || COLORBLIND_PALETTES.off;
+    ctx.fillStyle = isLocal ? pal.allyName : (isHostile ? pal.hostileName : '#ffffff');
     ctx.fillText(displayName, 80, 14);
 
     ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
     ctx.fillRect(10, 20, 140, 12);
 
     const pct = Math.max(0, Math.min(1, hp / maxHp));
-    ctx.fillStyle = isHostile ? '#ff3322' : (isLocal ? '#2ecc71' : '#3ba4ff');
+    ctx.fillStyle = isHostile ? pal.hostileFill : (isLocal ? pal.allyFill : '#3ba4ff');
     ctx.fillRect(12, 22, 136 * pct, 8);
 
     texture.needsUpdate = true;
@@ -1844,6 +2409,8 @@ export class EntityManager {
   update(dt) {
     // [perf-workstream] refresh batched threat-ring instances (Phase 4).
     if (this.ringBatcher) this.ringBatcher.update();
+    // Step 3: age/fade pooled weapon-trail ribbons.
+    if (this.trailPool) this.trailPool.update(dt);
     // 1. Target reticle pulse
     if (this.targetReticle.visible) {
       this.targetReticle.userData.pulse = (this.targetReticle.userData.pulse || 0) + dt * 4;
@@ -1855,6 +2422,8 @@ export class EntityManager {
     for (const group of this.playerMeshes.values()) {
       const u = group.userData;
       if (!u || !u.leftLeg || !u.rightLeg) continue;
+      // Step 4: stagger lean + shake while the stagger timer runs.
+      this._tickStaggerVisual(group, dt);
 
       // Phase 2: the animation state machine owns locomotion + procedural
       // fallback; legacy bone-tweening runs only for animator-less groups.
@@ -1863,6 +2432,8 @@ export class EntityManager {
         u.animator.update(dt);
         // characters track: hit flash, attack lunge, death fade
         updateCombatAnimation(group, dt);
+        // Step 3: sample a live weapon-trail ribbon while its swing lasts.
+        this._sampleWeaponTrail(group, dt);
         continue;
       }
 
@@ -1953,18 +2524,24 @@ export class EntityManager {
 
       // characters track: hit flash, attack lunge, death fade
       updateCombatAnimation(group, dt);
+      // Step 3: sample a live weapon-trail ribbon while its swing lasts.
+      this._sampleWeaponTrail(group, dt);
     }
 
     // 3. Animate Monster Orbiting Shards / Skulls / Floating Bodies
     for (const mobGroup of this.mobMeshes.values()) {
       const mu = mobGroup.userData;
       if (!mu) continue;
+      // Step 4: stagger lean + shake while the stagger timer runs.
+      this._tickStaggerVisual(mobGroup, dt);
       // Phase 2: the animation state machine owns locomotion; legacy
       // ambient motion only for animator-less groups.
       if (mu.animator) {
         mu.animator.setLocomotion({ moving: !!mu.isMoving, running: false });
         mu.animator.update(dt);
         updateCombatAnimation(mobGroup, dt);
+        // Step 3: sample a live weapon-trail ribbon while its swing lasts.
+        this._sampleWeaponTrail(mobGroup, dt);
         // Cinder thrall: lava-crack pulse + ember wisps (+ death fade).
         if (mu.cinder) this._updateCinderThrall(mobGroup, dt);
         continue;
@@ -1978,6 +2555,8 @@ export class EntityManager {
       }
       // characters track: hit flash on damage
       updateCombatAnimation(mobGroup, dt);
+      // Step 3: sample a live weapon-trail ribbon while its swing lasts.
+      this._sampleWeaponTrail(mobGroup, dt);
     }
 
     // 3b. Cinder thrall death crumbles: removed from mobMeshes at death but
@@ -1995,12 +2574,16 @@ export class EntityManager {
     // 4. Boss combat animation (death tip-over + fade) & character lighting rig
     if (this.bossMesh) {
       const bu = this.bossMesh.userData;
+      // Step 4: stagger lean + shake while the stagger timer runs.
+      this._tickStaggerVisual(this.bossMesh, dt);
       // Phase 2: the animation state machine drives boss locomotion.
       if (bu.animator) {
         bu.animator.setLocomotion({ moving: !!bu.isMoving, running: false });
         bu.animator.update(dt);
       }
       if (bu.bodyGroup) updateCombatAnimation(bu.bodyGroup, dt);
+      // Step 3: sample a live weapon-trail ribbon while its swing lasts.
+      this._sampleWeaponTrail(this.bossMesh, dt);
     }
     updateCharacterLighting(dt, performance.now() / 1000);
   }

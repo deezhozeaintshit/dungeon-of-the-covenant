@@ -5,6 +5,19 @@
 import { SettingsPanel } from '../settingspanel.js';
 import { initLobbyBrowser } from './lobbyBrowser.js?v=5.0';
 import { initObjectiveTracker } from './objectiveTracker.js?v=5.0';
+// Step 5 (systems): quest log panel (quest chain + daily/weekly challenges).
+import { initQuestLog } from './questLog.js?v=5.0';
+
+// Step 4 game feel: immediate click sound on every menu button this module
+// owns, through the existing audio manager (playSFX('ui_click')). No-op
+// before the audio arm gate. The visual press state is the global :active
+// brightness lift installed by ui/screens.js.
+function playUiClick() {
+  try {
+    const aud = window.gameApp && window.gameApp.audio;
+    if (aud && typeof aud.playSFX === 'function') aud.playSFX('ui_click');
+  } catch (e) { /* press feedback must never break the button */ }
+}
 
 export function initMainMenu({ game } = {}) {
   const tabs = Array.from(document.querySelectorAll('.lobby-tab'));
@@ -24,7 +37,7 @@ export function initMainMenu({ game } = {}) {
   }
 
   tabs.forEach(tab => {
-    tab.addEventListener('click', () => selectTab(tab));
+    tab.addEventListener('click', () => { playUiClick(); selectTab(tab); });
   });
 
   // Instantiate the real settings panel (previously constructed nowhere).
@@ -41,9 +54,10 @@ export function initMainMenu({ game } = {}) {
   }
 
   const openSettingsBtn = document.getElementById('btn-menu-open-settings');
-  if (openSettingsBtn) openSettingsBtn.addEventListener('click', openSettings);
+  if (openSettingsBtn) openSettingsBtn.addEventListener('click', () => { playUiClick(); openSettings(); });
 
   // Hidden alias: gamepad "start" triggers the real quickplay match button.
+  // No click sound here — the real button plays the war horn itself.
   const quickAlias = document.getElementById('btn-quickplay');
   const quickReal = document.getElementById('btn-quickplay-match');
   if (quickAlias && quickReal) {
@@ -51,19 +65,23 @@ export function initMainMenu({ game } = {}) {
   }
 
   // ---- Phase 2 (workstreams 3 + 5): lobby browser + objective tracker ----
+  // ---- Step 5 (systems): quest log (chain + daily/weekly challenges) ----
   // initNetwork() runs before initMainMenu in main.js, so game.network exists.
   let lobbyBrowser = null;
   let objectiveTracker = null;
+  let questLog = null;
   try {
     const net = (game && game.network) || (window.gameApp && window.gameApp.network);
     if (net) {
       lobbyBrowser = initLobbyBrowser({ game: game || window.gameApp, network: net });
       objectiveTracker = initObjectiveTracker({ game: game || window.gameApp, network: net });
+      questLog = initQuestLog({ game: game || window.gameApp, network: net });
       const app = game || window.gameApp;
       if (app) {
         app.ui = app.ui || {};
         app.ui.lobbyBrowser = lobbyBrowser;
         app.ui.objectives = objectiveTracker;
+        app.ui.questLog = questLog;
       }
       // The chamber panel is labeled "PRIVATE PARTY CHAMBER" — route the
       // generic createRoom() call at the network layer to the private room
@@ -83,7 +101,7 @@ export function initMainMenu({ game } = {}) {
 
   // "Browse open games" buttons — play panel (prominent, next to Quick Play)
   // and chamber panel. The browser keeps its own big QUICK PLAY button too.
-  const openBrowser = () => { if (lobbyBrowser) lobbyBrowser.open(); };
+  const openBrowser = () => { playUiClick(); if (lobbyBrowser) lobbyBrowser.open(); };
   const playActions = document.querySelector('.room-buttons.play-actions');
   if (playActions && !document.getElementById('btn-browse-rooms')) {
     const browseBtn = document.createElement('button');
@@ -115,6 +133,7 @@ export function initMainMenu({ game } = {}) {
     inviteBtn.innerHTML = '🔗 COPY INVITE LINK';
     inviteBtn.title = 'Copy a link that joins this chamber directly';
     inviteBtn.addEventListener('click', (e) => {
+      playUiClick();
       const code = (game && game.currentRoomCode) || (window.gameApp && window.gameApp.currentRoomCode);
       if (!code) return;
       const link = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(code)}`;
@@ -134,6 +153,7 @@ export function initMainMenu({ game } = {}) {
     codeDisplay.style.cursor = 'pointer';
     codeDisplay.title = 'Click to copy chamber code';
     codeDisplay.addEventListener('click', () => {
+      playUiClick();
       const code = codeDisplay.innerText.trim();
       if (!code || code === '----') return;
       const finish = () => {
@@ -175,7 +195,7 @@ export function initMainMenu({ game } = {}) {
     console.warn('[ui/mainMenu] invite-link parse failed:', err);
   }
 
-  return { selectTab, openSettings, settings, lobbyBrowser, objectiveTracker };
+  return { selectTab, openSettings, settings, lobbyBrowser, objectiveTracker, questLog };
 }
 
 export default { initMainMenu };

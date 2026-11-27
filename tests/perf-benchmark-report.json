@@ -1,5 +1,5 @@
 {
-  "generated": "2026-09-25T20:04:54.309Z",
+  "generated": "2026-09-25T20:05:53.357Z",
   "note": "Headless node benchmark: no GPU. Draw calls/triangles counted analytically from the scene graph (matches renderer.info semantics). UnrealBloomPass GPU cost not measurable here; the auto-degrade path that sheds it is verified in section D.",
   "baseline": {
     "calls": 1367,
@@ -21,7 +21,7 @@
   },
   "cinderGLBVerts": 37074,
   "cinderImpostorTris": 254,
-  "cpuLogicMsPerFrame": 0.471,
+  "cpuLogicMsPerFrame": 0.164,
   "entitiesUpdateIncluded": true,
   "checks": [
     {
@@ -132,7 +132,7 @@
     {
       "name": "per-frame JS logic < 8ms (leaves headroom for GPU)",
       "pass": true,
-      "detail": "0.47 ms"
+      "detail": "0.16 ms"
     }
   ]
 }

@@ -11,6 +11,9 @@ const Progression = require('./systems/Progression');
 const Abilities = require('./systems/Abilities');
 // Phase 3 loot & gear (workstream 2) — server-authoritative inventory/equip
 const Gear = require('./systems/Gear');
+// Step 5 (loot depth): item sets, account stash, and the crafting Forge.
+const Stash = require('./systems/Stash');
+const Crafting = require('./systems/Crafting');
 // Phase 3 meta-progression (workstream 5) — persistent account XP, covenant
 // ranks, unlockable classes/boons/stash tabs. Server-authoritative.
 const MetaProgression = require('./systems/MetaProgression');
@@ -18,6 +21,11 @@ const MetaProgression = require('./systems/MetaProgression');
 const { Objectives } = require('./systems/Objectives');
 // Phase 2 signature features (workstream 6)
 const Oaths = require('./systems/Oaths');
+
+// Step 5 (systems): persistent quest chain + daily/weekly challenges.
+// Progress is server-observed only; see systems/QuestChain.js header.
+const QuestChain = require('./systems/QuestChain');
+const Challenges = require('./systems/Challenges');
 
 // Phase 4 (workstream 4): Endless Rift mode — server-authoritative tier
 // scaling, affixes, keystone economy, and rift leaderboards.
@@ -30,7 +38,7 @@ const LivingDungeon = require('./systems/LivingDungeon');
 const Nemesis = require('./systems/Nemesis');
 // Phase 2 enemies + logic (workstream 1) — EnemyBrain exports { EnemyBrain, STATES }
 const Archetypes = require('./enemies/Archetypes');
-const { EnemyBrain } = require('./enemies/EnemyBrain');
+const { EnemyBrain, PACK_AI } = require('./enemies/EnemyBrain');
 const Elites = require('./enemies/Elites');
 const BossPhases = require('./enemies/BossPhases');
 
@@ -53,6 +61,39 @@ const CLASS_CONFIGS = {
 // Phase 3 meta-progression: unlockable hero classes (single source of truth
 // for stats lives in systems/MetaProgression.js).
 Object.assign(CLASS_CONFIGS, MetaProgression.EXTRA_CLASS_CONFIGS);
+
+// Step 4 (game feel): server-authoritative knockback + stagger/poise.
+// Knockback is a decaying velocity integrated through CollisionEngine
+// .moveAndSlide, so a shove slides along walls and can never push a mob
+// through a wall or off the floor. Poise fills per hit and breaks into a
+// stagger; diminishing returns grow the next poise bar and shrink the next
+// stagger, and a 1s immunity window after each stagger stops chain-stuns.
+// Distances below are initial velocities (u/s); displacement ≈ v / FRICTION.
+const FEEL = {
+  KB_LIGHT: 4.5,        // light hit: ~0.55u shove
+  KB_HEAVY: 13,         // heavy hit (dmg>=75, crit, shatter/execute): ~1.6u
+  KB_FRICTION: 8,       // per-second velocity decay
+  KB_COOLDOWN: 0.15,    // s between knockback applications on one mob
+  KB_ELITE_MULT: 0.5,   // elites resist half the shove
+  KB_BOSS_MULT: 0.15,   // bosses barely move, and only on heavy hits
+  POISE_NORMAL: 100,    // poise bar for normal mobs
+  POISE_ELITE: 220,     // elites take ~2x the beating to stagger
+  POISE_BOSS: 600,      // bosses: heavy hits only, stagger is rare
+  POISE_WINDOW: 2.5,    // s without a hit before poise starts draining
+  POISE_DECAY: 40,      // poise drained per second after the window
+  STAGGER_MOB: 0.8,     // s a staggered mob cannot act
+  STAGGER_BOSS: 1.0,    // s a staggered boss cannot act
+  STAGGER_MIN: 0.4,     // diminishing-returns floor on stagger duration
+  STAGGER_DR: 0.85,     // each repeat stagger lasts 85% of the last
+  POISE_GROWTH: 0.5,    // +50% poise bar per repeat stagger (cap 3x base)
+  STAGGER_IMMUNE: 1.0,  // s after a stagger during which poise cannot fill
+  STAGGER_RESET: 8,     // s without a stagger before DR counters reset
+  STAGGER_BONUS: 1.25,  // damage multiplier vs a staggered target
+  HEAVY_DMG: 75,        // damage threshold that counts as a heavy hit
+  PLAYER_STAGGER_DMG: 50, // damage taken that staggers the player
+  PLAYER_STAGGER_T: 0.35, // s of player control dampening
+  PLAYER_STAGGER_SLOW: 0.45 // movement speed multiplier while staggered
+};
 
 class Room {
   constructor(roomCode, hostSocket = null) {
@@ -107,7 +148,9 @@ class Room {
       metaProgression: MetaProgression, // Phase 3: persistent account ranks/unlocks
       livingDungeon: LivingDungeon,
       nemesis: Nemesis,
-      rift: Rift // Phase 4 (workstream 4): Endless Rift mode systems
+      rift: Rift, // Phase 4 (workstream 4): Endless Rift mode systems
+      questChain: QuestChain, // Step 5: persistent quest chain
+      challenges: Challenges // Step 5: daily / weekly challenges
     };
     this.systems.livingDungeon.init(this);
     this.systems.nemesis.init(this);
@@ -182,6 +225,8 @@ class Room {
       streakTimer: 0,
       overdrive: false,
       invulnerableTimer: 0,
+      // Step 4 (game feel): brief control dampening after a heavy hit.
+      staggerT: 0,
       equipment: {
         weapon: 'Covenant Arms (+0% DMG)',
         armor: 'Initiate Plate (+0 HP)',
@@ -228,6 +273,12 @@ class Room {
 
     this.players[socketId] = player;
 
+    // Step 5 (loot depth): restore the account stash onto the player.
+    // serverProfile is the server-resolved account record (null for
+    // guests/bots, who get a session-only stash). A stash failure must
+    // never break a join.
+    try { Stash.loadForPlayer(player, serverProfile); } catch (e) { /* stash must never break a join */ }
+
     // Restore account / IAP equipped item immediately if present
     if (profile && profile.equippedItem && typeof this.equipProceduralItem === 'function') {
       this.equipProceduralItem(player, profile.equippedItem);
@@ -268,13 +319,59 @@ class Room {
       this.systems?.rift?.applyPactToPlayer(this, player);
     }
 
+    // Step 5 (systems): load the persistent quest chain + challenge lists
+    // onto the in-room player (account record for linked accounts, fresh
+    // state for guests/bots). State is PUSHED to the client on the
+    // client's `quest_request_state` message (server.js) — not here, because
+    // socketMeta for the joiner is not set yet at addPlayer time.
+    if (!isBot) {
+      try { this.systems?.questChain?.loadForPlayer(this, player); } catch (e) { /* quest must never break a join */ }
+      try { this.systems?.challenges?.loadForPlayer(this, player); } catch (e) { /* same */ }
+    }
+
     return player;
   }
 
   removePlayer(socketId) {
     Abilities.dropPlayer(socketId);
     this.systems?.objectives?.onPlayerLeft(this, socketId);
+    // Step 5 (systems): flush any throttled quest/challenge progress to the
+    // account record before the player object is dropped.
+    try { this.systems?.questChain?.onPlayerLeft(this, socketId); } catch (e) { /* never break a leave */ }
+    try { this.systems?.challenges?.onPlayerLeft(this, socketId); } catch (e) { /* never break a leave */ }
     delete this.players[socketId];
+  }
+
+  // Step 5 (systems): quest + challenge event fan-out. Called ONLY from
+  // Room.js hooks on server-observed events — never from client input.
+  // _questEvent: one player (e.g. the killer, the chest opener).
+  // _questEventAll: every living human in the party (party feats: warden /
+  // boss / rift). Bots never earn quest progress.
+  _questEvent(player, type, data = {}) {
+    if (!player || player.isBot) return;
+    try { this.systems?.questChain?.onEvent(this, player, type, data); } catch (e) { /* quest must never break combat */ }
+    try { this.systems?.challenges?.onEvent(this, player, type, data); } catch (e) { /* same */ }
+  }
+  _questEventAll(type, data = {}) {
+    for (const p of Object.values(this.players)) this._questEvent(p, type, data);
+  }
+
+  // Step 5 (systems): push the authoritative quest + challenge state to one
+  // player (server.js `quest_request_state` handler). Broadcast carries
+  // playerId; clients ignore other players' state.
+  sendQuestStateTo(player) {
+    if (!player) return;
+    try { this.systems?.questChain?.pushState(this, player); } catch (e) { /* best-effort */ }
+    try { this.systems?.challenges?.pushState(this, player); } catch (e) { /* best-effort */ }
+  }
+
+  // Step 5 (systems): guest restore of the client's localStorage mirror.
+  // Guest-only and sanitized inside the modules; ignored for accounts.
+  restoreGuestQuest(player, rawChain, rawChallenges) {
+    if (!player) return;
+    try { this.systems?.questChain?.restoreGuest(this, player, rawChain); } catch (e) { /* best-effort */ }
+    try { this.systems?.challenges?.restoreGuest(this, player, rawChallenges); } catch (e) { /* best-effort */ }
+    this.sendQuestStateTo(player);
   }
 
   startDungeon() {
@@ -332,6 +429,16 @@ class Room {
     this.systems?.oaths?.onFloorStart(this);
     this.systems?.livingDungeon?.onFloorStart(this);
     this.systems?.nemesis?.onFloorStart(this);
+
+    // Step 5 (systems): entering the dungeon starts the quest chain.
+    this._questEventAll('enter_dungeon', {});
+    // Step 5 (systems): push quest + challenge state on dungeon start so the
+    // quest log populates immediately from the server push (the
+    // quest_request_state round-trip can surface late while the client is
+    // busy rendering the new floor).
+    for (const p of Object.values(this.players)) {
+      if (p && !p.isBot) this.sendQuestStateTo(p);
+    }
   }
 
   generateProceduralDungeonFloor(nextFloor = null, customSeed = null) {
@@ -373,6 +480,11 @@ class Room {
     this.systems?.oaths?.onFloorStart(this);
     this.systems?.livingDungeon?.onFloorStart(this);
     this.systems?.nemesis?.onFloorStart(this);
+
+    // Step 5 (systems): descending to a new floor counts for the chain
+    // (Floor Survivor) and the weekly Descent challenge. Floor 1 is the
+    // start, not a descent — startDungeon fires enter_dungeon instead.
+    this._questEventAll('floor_reached', { floor: this.floor });
   }
 
   initDungeonLayout() {
@@ -530,6 +642,20 @@ class Room {
       canFlee: stats.canFlee,
       statuses: {},
       isDead: false,
+      // Step 4 (game feel): knockback velocity (u/s, decayed in the mob
+      // tick) + poise/stagger state. poiseMax grows with diminishing
+      // returns after each stagger; see _applyHitFeel / _tickMobFeel.
+      poise: 0,
+      poiseMax: stats.role === 'elite' ? FEEL.POISE_ELITE : FEEL.POISE_NORMAL,
+      _poiseBase: stats.role === 'elite' ? FEEL.POISE_ELITE : FEEL.POISE_NORMAL,
+      staggerT: 0,
+      staggerCount: 0,
+      staggerImmuneT: 0,
+      staggerResetT: 0,
+      poiseWindowT: 0,
+      kbVx: 0,
+      kbVz: 0,
+      kbCooldownT: 0,
       // Phase 2 server-side mob damage intake: elite shield absorb, living
       // dungeon damage-taken mult, then the legacy wrapper application.
       takeDamage: (amount, damageType = 'physical', attacker = null) => {
@@ -540,7 +666,9 @@ class Room {
         amt = self.systems?.rift?.absorbShield(mob, amt) ?? amt;
         amt = Math.round(amt * (self.systems?.livingDungeon?.getDamageTakenMult(mob, damageType) ?? 1));
         const buffMult = (attacker && attacker.damageBuff) ? attacker.damageBuff : 1.0;
-        const scaledAmount = Math.round(amt * buffMult);
+        let scaledAmount = Math.round(amt * buffMult);
+        // Step 4: staggered targets take bonus damage.
+        if (mob.staggerT > 0) scaledAmount = Math.round(scaledAmount * FEEL.STAGGER_BONUS);
         const combo = ComboEngine.processHit(attacker, mob, damageType, scaledAmount);
         const totalDmg = scaledAmount + (combo ? combo.bonusDamage : 0);
         mob.hp = Math.max(0, mob.hp - totalDmg);
@@ -548,6 +676,8 @@ class Room {
         // memory, oath damage log.
         if (attacker && attacker.id) {
           if (mob._brain) mob._brain.registerThreat(attacker.id, totalDmg);
+          // Step 5 (pack AI): the hit calls nearby allies to the fight.
+          self._shareAggro(mob, attacker);
           self.systems?.nemesis?.onMobDamaged(self, mob, attacker, totalDmg);
           self.systems?.livingDungeon?.recordDamage(self, attacker, totalDmg, damageType);
           self.systems?.oaths?.recordDamageDealt(self, attacker.id, totalDmg);
@@ -615,8 +745,41 @@ class Room {
         return np;
       },
       hasLineOfSight: (x1, z1, x2, z2) => CollisionEngine.hasLineOfSight(x1, z1, x2, z2),
-      nextTelegraphId: () => `etel_${this.nextEntityId++}`
+      nextTelegraphId: () => `etel_${this.nextEntityId++}`,
+      time: Date.now() / 1000 // Step 5: pack-AI clock (war-cry cooldowns)
     };
+  }
+
+  // Step 5 (pack AI): aggro share — when a mob is hit, living allies
+  // within PACK_AI.AGGRO_SHARE_RADIUS of the victim join the fight
+  // against the same attacker. Fair by construction: only mobs already
+  // alive in the room (no spawns), never mid-windup, never staggered or
+  // frozen, and throttled to once per second per victim so a damage
+  // beam doesn't re-trigger it every tick. Shared allies get threat so
+  // highest_threat policies keep the attacker, and a last-known position
+  // so they hunt to the spot even if the attacker is out of their own
+  // aggro range.
+  _shareAggro(mob, attacker) {
+    if (!mob || !attacker || !attacker.id) return;
+    const now = Date.now() / 1000;
+    if ((mob._aggroShareAt || 0) + PACK_AI.AGGRO_SHARE_COOLDOWN > now) return;
+    mob._aggroShareAt = now;
+    for (const ally of this.mobs) {
+      if (ally === mob || ally.isDead || !ally._brain) continue;
+      if (Math.hypot(ally.x - mob.x, ally.z - mob.z) > PACK_AI.AGGRO_SHARE_RADIUS) continue;
+      if ((ally.staggerT || 0) > 0) continue;
+      if (ComboEngine.hasStatus(ally, 'frozen')) continue;
+      const brain = ally._brain;
+      if (brain.ai.windup || brain.ai.warCry) continue; // don't yank a telegraph
+      brain.ai.targetId = attacker.id;
+      brain.ai.lastKnownX = attacker.x;
+      brain.ai.lastKnownZ = attacker.z;
+      brain.registerThreat(attacker.id, PACK_AI.AGGRO_SHARE_THREAT);
+      if (brain.ai.state === 'patrol' || brain.ai.state === 'search') {
+        brain._setState('chase');
+        brain.ai.lostSightTime = 0;
+      }
+    }
   }
 
   // Phase 2: server-authoritative projectile push (mob/boss brains use this;
@@ -725,6 +888,12 @@ class Room {
     // Covenant Gold Forge Upgrades (Spend collected gold mid-run)
     if (inputData.forgeUpgrade) {
       this.handleForgeUpgrade(player, inputData.forgeUpgrade);
+    }
+
+    // Step 5 (loot depth): the crafting Forge — temper / brew / re-roll /
+    // use-elixir. All costs validated server-side in systems/Crafting.js.
+    if (inputData.craftAction) {
+      Crafting.handleCraftAction(this, player, inputData.craftAction);
     }
 
     // Live Cosmetic Aura & Title Equip from Covenant Emporium
@@ -851,6 +1020,13 @@ class Room {
         z: player.z,
         style: 'heal'
       });
+    }
+
+    // Step 5 (systems): a weapon/armor temper counts for the chain
+    // (Tempered in Blood) and the forge challenges. The elixir is a
+    // consumable surge, not an upgrade — it does not count.
+    if (upgradeType === 'weapon' || upgradeType === 'armor') {
+      this._questEvent(player, 'forge_upgrade', { upgradeType });
     }
   }
 
@@ -1585,7 +1761,11 @@ class Room {
     // 5. Update Boss — Phase 2 PhaseBoss (workstream 1) via coordinator ctx.
     // bossCtx: { players, broadcast, damagePlayer, spawnAdds, spawnProjectile, nextTelegraphId }.
     if (this.boss && !this.boss.isDead) {
-      this.boss.update(simDt, {
+      // Step 4: boss stagger freezes the boss for the tick (no attacks, no
+      // telegraphs); a phase change staggers it outright (phase break).
+      const bossStaggered = this._tickBossFeel(simDt);
+      const phaseBefore = this.boss.phase;
+      if (!bossStaggered) this.boss.update(simDt, {
         players: this.players,
         broadcast: (msg) => this.broadcast(msg),
         damagePlayer: (p, amt, type, src, attacker = null) =>
@@ -1598,6 +1778,12 @@ class Room {
         spawnProjectile: (opts) => this._pushProjectile(opts),
         nextTelegraphId: () => `btel_${this.nextEntityId++}`
       });
+      if (this.boss.phase !== phaseBefore && !this.boss.isDead) {
+        this._staggerBoss(1.2, true);
+        // Step 5 (systems): a boss entering a later phase counts for the
+        // chain (Break the Sovereign) and the daily Crack the Crown.
+        this._questEventAll('boss_phase', { phase: this.boss.phase });
+      }
     }
 
     // 6. Update Ground Effects & Environmental Dungeon Traps
@@ -1607,6 +1793,11 @@ class Room {
     // 7. Check Floor Loot Pickup
     this.updateFloorLoot();
 
+
+    // Step 5 (systems): flush throttled quest / challenge progress to the
+    // account records (dirty-flag check — near-free when nothing changed).
+    try { this.systems?.questChain?.flushDirty(this); } catch (e) { /* never break the tick */ }
+    try { this.systems?.challenges?.flushDirty(this); } catch (e) { /* never break the tick */ }
 
     // 9. Check Victory or Defeat
     this.checkEndConditions();
@@ -1705,6 +1896,8 @@ class Room {
       if (p.invulnerableTimer > 0) {
         p.invulnerableTimer = Math.max(0, p.invulnerableTimer - dt);
       }
+      // Step 4: player stagger countdown (control dampening, not a stun).
+      if (p.staggerT > 0) p.staggerT = Math.max(0, p.staggerT - dt);
       if (p.streakTimer > 0) {
         p.streakTimer = Math.max(0, p.streakTimer - dt);
         if (p.streakTimer <= 0) {
@@ -1771,7 +1964,9 @@ class Room {
             const airBoost = isAirborne ? 1.32 : 1.0;
             // Phase 2: oath speed multipliers (Ashen Martyr ally-boost / Hollow Saint penalty).
             const oathSpeed = this.systems?.oaths?.getSpeedMult(p) ?? 1;
-            const speed = p.speed * overdriveBoost * airBoost * (ComboEngine.hasStatus(p, 'tar') && !isAirborne ? 0.4 : 1.0) * oathSpeed;
+            // Step 4: staggered players move at 45% until the stagger clears.
+            const staggerSlow = (p.staggerT || 0) > 0 ? FEEL.PLAYER_STAGGER_SLOW : 1.0;
+            const speed = p.speed * overdriveBoost * airBoost * (ComboEngine.hasStatus(p, 'tar') && !isAirborne ? 0.4 : 1.0) * oathSpeed * staggerSlow;
             const newPos = CollisionEngine.moveAndSlide(p.x, p.z, p.vx, p.vz, speed, dt, 0.6, isAirborne);
             p.x = newPos.x;
             p.z = newPos.z;
@@ -1998,10 +2193,17 @@ class Room {
       const seals = this.boss.sealsRemaining ?? 2;
       const wardMult = seals === 2 ? 0.50 : (seals === 1 ? 0.75 : 1.20);
       projDmg = Math.round(projDmg * wardMult * (this.systems?.livingDungeon?.getDamageTakenMult(this.boss, proj.damageType) ?? 1));
+      // Step 4: staggered boss takes bonus damage.
+      if ((this.boss._staggerT || 0) > 0) projDmg = Math.round(projDmg * FEEL.STAGGER_BONUS);
     }
     const res = typeof target.takeDamage === 'function'
       ? target.takeDamage(projDmg, proj.damageType, attacker)
       : { damageDealt: projDmg, isDead: false };
+    // Step 4: light knockback + poise from projectile hits (heavy only if
+    // the projectile itself hits hard — most are light shoves).
+    if (!target.isDead && (target === this.boss || this.mobs.includes(target))) {
+      this._applyHitFeel(attacker, target, { damage: res.damageDealt || projDmg, damageType: proj.damageType, heavy: projDmg >= FEEL.HEAVY_DMG });
+    }
     if (attacker && res.damageDealt) {
       attacker.stats.damageDealt += res.damageDealt;
       if (attacker.lifesteal > 0 && !attacker.isDead && attacker.id) {
@@ -2037,6 +2239,12 @@ class Room {
     for (const m of this.mobs) {
       if (m.isDead) continue;
       ComboEngine.tickStatuses(m, dt);
+
+      // Step 4: knockback integration + stagger/poise countdown. Runs
+      // before the frozen check, so a shove still moves a frozen body. A
+      // staggered mob cannot act (the brain guards this too).
+      this._tickMobFeel(m, dt);
+      if (m.staggerT > 0) continue;
 
       if (ComboEngine.hasStatus(m, 'frozen')) continue;
 
@@ -2251,6 +2459,12 @@ class Room {
       attackerId: attacker?.id || null
     });
 
+    // Step 4: a heavy hit staggers the player — brief control dampening,
+    // never a stun lock (0.35s, movement at 45%, attacks unaffected).
+    if (res && res.dealt >= FEEL.PLAYER_STAGGER_DMG && !player.isDead && !player.isDowned) {
+      player.staggerT = FEEL.PLAYER_STAGGER_T;
+    }
+
     // Phase 4 (workstream 4): rift 'vampiric' affix — enemies heal a slice of
     // the damage they deal. No-op outside rift rooms.
     this.systems?.rift?.onPlayerDamaged(this, player, attacker, res?.dealt || 0);
@@ -2335,6 +2549,25 @@ class Room {
     return Gear.unequip(this, playerId, slot);
   }
 
+  // Step 5 (loot depth): thin wrappers for stash / salvage messages.
+  // Server.js routes the WS cases here; the modules validate everything.
+  handleStashStore(playerId, itemId) {
+    return Stash.store(this, playerId, itemId);
+  }
+
+  handleStashRetrieve(playerId, itemId) {
+    return Stash.retrieve(this, playerId, itemId);
+  }
+
+  handleGearSalvage(playerId, itemId) {
+    return Crafting.salvageItem(this, playerId, itemId);
+  }
+
+  handleStashSync(playerId) {
+    const p = this.players[playerId];
+    if (p) Stash.sendStashUpdate(this, p);
+  }
+
   updateFloorLoot() {
     for (const loot of this.floorLoot) {
       if (loot.pickedUp || loot.type === 'epic_chest') continue;
@@ -2410,6 +2643,9 @@ class Room {
             }
           } else if (loot.type === 'treasure_chest') {
             p.stats.goldCollected += loot.value;
+            // Step 5 (systems): opening a chest counts for the chain
+            // (Plunder the Dark) and the chest challenges.
+            this._questEvent(p, 'chest_opened', {});
             this.totalGoldDropped += loot.value;
             Health.healPlayer(this, p.id, Math.round(p.maxHp * 0.35), 'Treasure Chest');
             const chestBiome = (this.proceduralConfig && this.proceduralConfig.biome && this.proceduralConfig.biome.id) || 'ossuary_crypt';
@@ -2632,6 +2868,18 @@ class Room {
     this.systems?.objectives?.onEnemyKilled(this, entity, killer);
     this.systems?.oaths?.onKill(this, entity, killer);
     this.systems?.livingDungeon?.recordKill(this, entity, killer);
+    // Step 5 (systems): quest + challenge kill credit. The killer earns
+    // the slay count; warden / boss kills are party feats — every living
+    // human in the room earns them.
+    if (killer) {
+      this._questEvent(killer, 'enemy_killed', {
+        type: entity.type, isElite, isBoss
+      });
+    }
+    if (entity.type === 'elite_executioner' || entity.type === 'elite_lich') {
+      this._questEventAll('warden_slain', { type: entity.type });
+    }
+    if (isBoss) this._questEventAll('boss_slain', {});
     // Phase 4 (workstream 4): rift 'volatile' detonation. No-op outside rifts.
     this.systems?.rift?.onMobDeath(this, entity, killer);
   }
@@ -2670,7 +2918,12 @@ class Room {
 
     // Phase 4 (workstream 4): rift clear — tier unlock, daily delve bonus,
     // deepest-tier leaderboard submit. Single execution, server-measured.
-    if (this.riftTier > 0) this.systems?.rift?.onRiftCleared(this, killer);
+    if (this.riftTier > 0) {
+      this.systems?.rift?.onRiftCleared(this, killer);
+      // Step 5 (systems): a cleared rift tier completes the Riftwalker
+      // chain step and the rift challenges (party feat — all humans).
+      if (this._riftCleared) this._questEventAll('rift_cleared', { tier: this.riftTier });
+    }
   }
 
   generatePostGameSummary() {
@@ -2850,6 +3103,146 @@ class Room {
     this.handleEntityDeath(mob, killer);
   }
 
+  // Step 4 (game feel): knockback + poise/stagger, server-authoritative.
+  // Called from every player-damage route once the dealt damage is known.
+  // Knockback points away from the attacker (falls back to the blast
+  // centre when there is no attacker). Boss feel state hangs off
+  // _-prefixed fields set here in Room — BossPhases.js is untouched.
+  _applyHitFeel(attacker, target, opts = {}) {
+    if (!target || target.isDead) return;
+    const isBoss = target === this.boss;
+    const dmg = Math.max(0, opts.damage || 0);
+    const heavy = !!opts.heavy || dmg >= FEEL.HEAVY_DMG;
+    const fromX = (attacker && typeof attacker.x === 'number') ? attacker.x : (opts.fromX ?? target.x);
+    const fromZ = (attacker && typeof attacker.z === 'number') ? attacker.z : (opts.fromZ ?? target.z);
+
+    // --- knockback: decaying velocity, integrated through moveAndSlide ---
+    if ((target.kbCooldownT || 0) <= 0) {
+      let speed = heavy ? FEEL.KB_HEAVY : FEEL.KB_LIGHT;
+      if (isBoss) {
+        if (!heavy) speed = 0; // light hits never move a boss
+        else speed *= FEEL.KB_BOSS_MULT;
+      } else if (target.isElite || target.role === 'elite') {
+        speed *= FEEL.KB_ELITE_MULT;
+      }
+      if (speed > 0) {
+        const dx = target.x - fromX;
+        const dz = target.z - fromZ;
+        const d = Math.hypot(dx, dz) || 1;
+        // Overwrite (never add): a multi-hit beam cannot stack one shove
+        // into a launch, and the per-mob cooldown gates re-application.
+        target.kbVx = (dx / d) * speed;
+        target.kbVz = (dz / d) * speed;
+        target.kbCooldownT = FEEL.KB_COOLDOWN;
+      }
+    }
+
+    // --- poise: fills per hit, breaks into a stagger ---
+    if (isBoss) {
+      if (!heavy) return; // bosses only build poise on heavy hits
+      if ((target._staggerImmuneT || 0) > 0 || (target._staggerT || 0) > 0) return;
+      target._poise = (target._poise || 0) + dmg;
+      target._poiseWindowT = FEEL.POISE_WINDOW;
+      if (target._poise >= FEEL.POISE_BOSS) this._staggerBoss(FEEL.STAGGER_BOSS, false);
+      return;
+    }
+    if ((target.staggerImmuneT || 0) > 0 || (target.staggerT || 0) > 0) return;
+    target.poise = (target.poise || 0) + dmg;
+    target.poiseWindowT = FEEL.POISE_WINDOW;
+    if (target.poise >= (target.poiseMax || FEEL.POISE_NORMAL)) this._staggerMob(target);
+  }
+
+  // Break a mob's poise: it cannot act, takes bonus damage, and its next
+  // poise bar is bigger / next stagger shorter (diminishing returns).
+  _staggerMob(mob) {
+    if (!mob || mob.isDead) return;
+    mob.staggerCount = (mob.staggerCount || 0) + 1;
+    mob.staggerT = Math.max(FEEL.STAGGER_MIN, FEEL.STAGGER_MOB * Math.pow(FEEL.STAGGER_DR, mob.staggerCount - 1));
+    mob.poise = 0;
+    mob.poiseMax = Math.min(mob._poiseBase * 3, mob._poiseBase * (1 + FEEL.POISE_GROWTH * mob.staggerCount));
+    mob.staggerResetT = FEEL.STAGGER_RESET;
+    mob.kbVx = 0; mob.kbVz = 0;
+    if (mob._brain) mob._brain.interruptForStagger();
+    this.broadcast({ type: 'floating_text', text: '💫 STAGGERED!', x: mob.x, z: mob.z, style: 'crit' });
+  }
+
+  // Boss stagger: same shape as mobs, rarer (poise only on heavy hits) and
+  // never chainable — it also clears any live windup/telegraph.
+  _staggerBoss(duration, isPhaseBreak) {
+    const b = this.boss;
+    if (!b || b.isDead) return;
+    b._staggerCount = (b._staggerCount || 0) + 1;
+    b._staggerT = isPhaseBreak
+      ? Math.max(duration, 1.2)
+      : Math.max(FEEL.STAGGER_MIN, duration * Math.pow(FEEL.STAGGER_DR, b._staggerCount - 1));
+    b._poise = 0;
+    b._staggerResetT = FEEL.STAGGER_RESET;
+    b.activeTelegraph = null; // a stagger interrupts the windup outright
+    b.kbVx = 0; b.kbVz = 0;
+    this.broadcast({ type: 'floating_text', text: isPhaseBreak ? '💫 PHASE BREAK — STAGGERED!' : '💫 STAGGERED!', x: b.x, z: b.z, style: 'crit' });
+  }
+
+  // Per-tick feel integration for one mob: stagger countdown, poise decay,
+  // knockback velocity (wall-safe via moveAndSlide). Runs even while the
+  // mob is frozen or staggered — a shove still moves a frozen body.
+  _tickMobFeel(m, dt) {
+    if (m.kbCooldownT > 0) m.kbCooldownT -= dt;
+    if (m.staggerResetT > 0) {
+      m.staggerResetT -= dt;
+      if (m.staggerResetT <= 0) { m.staggerCount = 0; m.poiseMax = m._poiseBase; }
+    }
+    if (m.staggerT > 0) {
+      m.staggerT -= dt;
+      if (m.staggerT <= 0) { m.staggerT = 0; m.staggerImmuneT = FEEL.STAGGER_IMMUNE; }
+    } else if (m.staggerImmuneT > 0) {
+      m.staggerImmuneT -= dt;
+    }
+    if (m.poiseWindowT > 0) {
+      m.poiseWindowT -= dt;
+    } else if (m.poise > 0) {
+      m.poise = Math.max(0, m.poise - FEEL.POISE_DECAY * dt);
+    }
+    const sp = Math.hypot(m.kbVx || 0, m.kbVz || 0);
+    if (sp > 0.5) {
+      const np = CollisionEngine.moveAndSlide(m.x, m.z, m.kbVx, m.kbVz, sp, dt, 0.5);
+      m.x = np.x; m.z = np.z;
+      const decay = Math.max(0, 1 - FEEL.KB_FRICTION * dt);
+      m.kbVx *= decay; m.kbVz *= decay;
+    } else if (sp > 0) {
+      m.kbVx = 0; m.kbVz = 0;
+    }
+  }
+
+  // Per-tick feel integration for the boss. Returns true while the boss is
+  // staggered (caller skips boss.update: no attacks, no telegraphs).
+  _tickBossFeel(dt) {
+    const b = this.boss;
+    if (!b || b.isDead) return false;
+    if ((b.kbCooldownT || 0) > 0) b.kbCooldownT -= dt;
+    if ((b._staggerResetT || 0) > 0) {
+      b._staggerResetT -= dt;
+      if (b._staggerResetT <= 0) b._staggerCount = 0;
+    }
+    if ((b._staggerT || 0) > 0) {
+      b._staggerT -= dt;
+      if (b._staggerT <= 0) { b._staggerT = 0; b._staggerImmuneT = FEEL.STAGGER_IMMUNE; }
+      return true;
+    }
+    if ((b._staggerImmuneT || 0) > 0) b._staggerImmuneT -= dt;
+    if ((b._poiseWindowT || 0) > 0) b._poiseWindowT -= dt;
+    else if ((b._poise || 0) > 0) b._poise = Math.max(0, b._poise - FEEL.POISE_DECAY * dt);
+    const sp = Math.hypot(b.kbVx || 0, b.kbVz || 0);
+    if (sp > 0.5) {
+      const np = CollisionEngine.moveAndSlide(b.x, b.z, b.kbVx, b.kbVz, sp, dt, 0.5);
+      b.x = np.x; b.z = np.z;
+      const decay = Math.max(0, 1 - FEEL.KB_FRICTION * dt);
+      b.kbVx *= decay; b.kbVz *= decay;
+    } else if (sp > 0) {
+      b.kbVx = 0; b.kbVz = 0;
+    }
+    return false;
+  }
+
   dealAreaDamage(attacker, x, z, radius, damage, damageType, extra = {}) {
     const buffMult = (attacker && attacker.damageBuff) ? attacker.damageBuff : 1.0;
     const critChance = (attacker ? (attacker.critChance || 0.18) + (attacker.overdrive ? 0.25 : 0) : 0);
@@ -2867,13 +3260,17 @@ class Room {
         const seals = this.boss.sealsRemaining ?? 2;
         const wardMult = seals === 2 ? 0.50 : (seals === 1 ? 0.75 : 1.20);
         const bossMult = (this.systems?.livingDungeon?.getDamageTakenMult(this.boss, damageType) ?? 1) * wardMult;
-        const res = this.boss.takeDamage(Math.round(scaledDmg * bossMult), damageType, attacker);
+        // Step 4: staggered boss takes bonus damage.
+        const staggerMult = (this.boss._staggerT || 0) > 0 ? FEEL.STAGGER_BONUS : 1;
+        const res = this.boss.takeDamage(Math.round(scaledDmg * bossMult * staggerMult), damageType, attacker);
         if (attacker && res.damageDealt) {
           attacker.stats.damageDealt += res.damageDealt;
           this.systems?.nemesis?.onMobDamaged(this, this.boss, attacker, res.damageDealt);
           this.systems?.livingDungeon?.recordDamage(this, attacker, res.damageDealt, damageType);
           this.systems?.oaths?.recordDamageDealt(this, attacker.id, res.damageDealt);
         }
+        // Step 4: knockback + poise/stagger on the boss (heavy hits only).
+        if (!res.isDead) this._applyHitFeel(attacker, this.boss, { damage: res.damageDealt, damageType, heavy: isCrit || damageType === 'shatter' || damageType === 'execute', fromX: x, fromZ: z });
         if (isCrit && attacker && !attacker.isBot) {
           this.broadcast({ type: 'floating_text', text: `💥 CRIT! -${res.damageDealt}`, x: this.boss.x, z: this.boss.z, style: 'crit' });
         }
@@ -2895,6 +3292,8 @@ class Room {
         if (isCrit && attacker && !attacker.isBot) {
           this.broadcast({ type: 'floating_text', text: `💥 CRIT! -${res.damageDealt || scaledDmg}`, x: m.x, z: m.z, style: 'crit' });
         }
+        // Step 4: knockback + poise/stagger on the mob.
+        if (!m.isDead) this._applyHitFeel(attacker, m, { damage: res.damageDealt || scaledDmg, damageType, heavy: isCrit || damageType === 'shatter' || damageType === 'execute', fromX: x, fromZ: z });
         this._resolveMobLethal(m, attacker);
       }
     }
@@ -2913,12 +3312,18 @@ class Room {
       const seals = this.boss.sealsRemaining ?? 2;
       const wardMult = seals === 2 ? 0.50 : (seals === 1 ? 0.75 : 1.20);
       dealtAmt = Math.round(scaledDmg * wardMult * (this.systems?.livingDungeon?.getDamageTakenMult(this.boss, damageType) ?? 1));
+      // Step 4: staggered boss takes bonus damage.
+      if ((this.boss._staggerT || 0) > 0) dealtAmt = Math.round(dealtAmt * FEEL.STAGGER_BONUS);
     }
     const res = target.takeDamage ? target.takeDamage(dealtAmt, damageType, attacker) : { damageDealt: scaledDmg };
     if (!target.takeDamage && target.hp !== undefined) target.hp = Math.max(0, target.hp - scaledDmg);
     if (attacker) attacker.stats.damageDealt += (res.damageDealt || scaledDmg);
     if (isCrit && attacker && !attacker.isBot) {
       this.broadcast({ type: 'floating_text', text: `💥 CRIT! -${res.damageDealt || scaledDmg}`, x: target.x, z: target.z, style: 'crit' });
+    }
+    // Step 4: knockback + poise/stagger (mobs and boss alike).
+    if (!target.isDead && (target === this.boss || this.mobs.includes(target))) {
+      this._applyHitFeel(attacker, target, { damage: res.damageDealt || scaledDmg, damageType, heavy: isCrit || damageType === 'shatter' || damageType === 'execute' });
     }
     this._resolveMobLethal(target, attacker);
     // Phase 2: objective shrines take real damage from direct strikes.
@@ -3043,6 +3448,9 @@ class Room {
         ...Health.snapshotFields(p),
         ...Progression.snapshotFields(p),
         ...Gear.snapshotFields(p),
+        // Step 5 (crafting): shards + elixirs ride the tick snapshot so the
+        // Forge panel can display them without a separate request.
+        ...Crafting.snapshotFields(p),
         gold: p.stats.goldCollected || 0,
         damageBuff: p.damageBuff || 1.0,
         lifesteal: p.lifesteal || 0,
@@ -3061,10 +3469,18 @@ class Room {
         downedTimer: p.downedTimer,
         reviveProgress: p.reviveProgress,
         statuses: p.statuses,
+        // Step 4 (game feel): stagger state for the client flinch reaction.
+        staggered: (p.staggerT || 0) > 0,
         // Phase 2: oath state for HUD badges.
         oathState: p.oathState || { oaths: [] }
       })),
-      boss: this.boss ? this.boss.getState() : null,
+      boss: this.boss ? {
+        ...this.boss.getState(),
+        // Step 4 (game feel): boss stagger/poise for the client reaction.
+        staggered: (this.boss._staggerT || 0) > 0,
+        staggerT: +(this.boss._staggerT || 0).toFixed(2),
+        poiseFrac: +((this.boss._poise || 0) / FEEL.POISE_BOSS).toFixed(2)
+      } : null,
       // Phase 4 (workstream 4): rift state for the HUD (null in campaign).
       rift: this.systems?.rift?.getPublicState(this) || null,
       // Phase 2 (enemies/PROTOCOL.md): mob sync payload for client
@@ -3088,7 +3504,12 @@ class Room {
         affixes: m.affixes || [],
         auraColor: m.auraColor,
         stealthed: !!m.stealthed,
-        statuses: m.statuses
+        statuses: m.statuses,
+        // Step 4 (game feel): knockback rides the authoritative x/z; the
+        // stagger flag + remaining time drive the client flinch reaction.
+        staggered: (m.staggerT || 0) > 0,
+        staggerT: +(m.staggerT || 0).toFixed(2),
+        poiseFrac: +((m.poise || 0) / (m.poiseMax || 1)).toFixed(2)
       })),
       // Phase 2: oath shrines + objectives + signature state (SIGNATURE_PROTOCOL §2.7).
       shrines: (this.shrines || []).map(s => ({
